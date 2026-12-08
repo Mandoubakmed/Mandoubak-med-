@@ -1,6 +1,9 @@
 import './utils/suppressViteHmrErrors.ts';
 import React, { StrictMode, Component } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Analytics } from '@vercel/analytics/react';
+import { SpeedInsights } from '@vercel/speed-insights/react';
+import { Capacitor } from '@capacitor/core';
 import App from './App.tsx';
 import './index.css';
 import { initGlobalApiProxy } from './utils/apiConfig.ts';
@@ -112,19 +115,42 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
   }
 }
 
-// Service Worker registration for PWA installability and offline support
+// Service Worker handling: unregister & clear caches in dev mode to prevent stale React prebundled chunk conflicts; register in production
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch((err) => {
-      console.debug('Service Worker registration notice:', err);
+  if (import.meta.env.DEV) {
+    navigator.serviceWorker.getRegistrations().then((registrations) => {
+      for (const reg of registrations) {
+        reg.unregister().catch(() => {});
+      }
     });
-  });
+    if ('caches' in window) {
+      caches.keys().then((names) => {
+        for (const name of names) {
+          caches.delete(name).catch(() => {});
+        }
+      });
+    }
+  } else {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch((err) => {
+        console.debug('Service Worker registration notice:', err);
+      });
+    });
+  }
 }
+
+const isWebRuntime = !Capacitor.isNativePlatform();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <RootErrorBoundary>
       <App />
+      {isWebRuntime && (
+        <>
+          <Analytics />
+          <SpeedInsights />
+        </>
+      )}
     </RootErrorBoundary>
   </StrictMode>,
 );

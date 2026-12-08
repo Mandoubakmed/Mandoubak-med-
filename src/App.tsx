@@ -1,14 +1,18 @@
-import React, { useState, useEffect } from "react";
-import { Product, StockReport, Order, OrderItem, User, Visit, VisitTask, Notification, AppSettings, Agreement, DeviceContact, DeviceInfo, Complaint, ComplaintStatus, ComplaintType, ComplaintPriority } from "./types";
+import React, { useState, useEffect, useMemo, useRef } from "react";
+import { authenticatedFetch as fetch, setAppSessionToken, clearAppSessionToken } from "./utils/authenticatedFetch";
+import { Product, StockReport, Order, OrderItem, User, UserPermissions, Visit, VisitTask, Notification, AppSettings, Agreement, DeviceContact, DeviceInfo, Complaint, ComplaintStatus, ComplaintType, ComplaintPriority } from "./types";
 import { DEFAULT_PRODUCTS } from "./data/defaultProducts";
+import { DEFAULT_CLIENTS } from "./data/defaultClients";
 import { PharmaGames } from "./components/PharmaGames";
 import { QRCodeModal } from "./components/QRCodeModal";
 import { GeminiChatModal } from "./components/GeminiChatModal";
 import { PromoVideoModal } from "./components/PromoVideoModal";
 import { AiCreativeStudioModal } from "./components/AiCreativeStudioModal";
 import { AdminAnalyticsDashboard } from "./components/AdminAnalyticsDashboard";
+import { AlertsDashboard } from "./components/AlertsDashboard";
 import { AgreementsManager } from "./components/AgreementsManager";
 import { GoogleChatTab } from "./components/GoogleChatTab";
+import { GoogleDocsTab } from "./components/GoogleDocsTab";
 import { PediatricDoseCalculator } from "./components/PediatricDoseCalculator";
 import { DrugInteractionsAndMonographs } from "./components/DrugInteractionsAndMonographs";
 import { PharmacyLoyaltyHub } from "./components/PharmacyLoyaltyHub";
@@ -24,19 +28,33 @@ import { CategoryManagerModal } from "./components/CategoryManagerModal";
 import { OnboardingFlowModal } from "./components/OnboardingFlowModal";
 import { QRScannerModal } from "./components/QRScannerModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { PermissionsManager } from "./components/PermissionsManager";
 import { DownloadApkModal } from "./components/DownloadApkModal";
 import { fetchOnboardingFlow, OnboardingFlowType } from "./services/remoteConfigService";
+import { initNativePushNotifications } from "./services/pushNotificationService";
 import { ExcelDataPreview } from "./components/ExcelDataPreview";
 import { PrintOrderModal } from "./components/PrintOrderModal";
 import { BioscienceSkillsExplorer } from "./components/BioscienceSkillsExplorer";
 import { GoogleChatModal } from "./components/GoogleChatModal";
 import { AdminArchiveView } from "./components/AdminArchiveView";
+import { SystemStatus } from "./components/SystemStatus";
+import { SecretCVPage } from "./components/SecretCVPage";
+import { CVBarcodeModal } from "./components/CVBarcodeModal";
+import { SalesReports } from "./components/SalesReports";
+import { OrderResponseSpeedChart } from "./components/OrderResponseSpeedChart";
 import {
   PREDEFINED_CATEGORIES,
   DEFAULT_CATEGORY_COLORS,
   CATEGORY_PALETTE,
   getCategoryColor,
 } from "./data/predefinedCategories";
+import { StockWarningBadge } from "./components/StockWarningBadge";
+import {
+  loadClientLowStockThreshold,
+  saveClientLowStockThreshold,
+  getLatestStockReportsByProduct,
+  evaluateProductStockWarning,
+} from "./utils/stockAlerts";
 import { updateUserProfile } from "./services/userProfileService";
 import {
   saveOfflineOrder,
@@ -51,10 +69,12 @@ import {
   isDeviceOnline,
   updateOfflineOrderStatus,
   deleteOfflineOrder,
-  deleteOfflineStockReport
+  deleteOfflineStockReport,
+  addSyncLog,
+  getSyncLogs
 } from "./utils/offlineSync";
 import { collection, doc, getDocs, setDoc, getDoc, query, where, orderBy, deleteDoc, onSnapshot } from "firebase/firestore";
-import { db, isFirebaseConfigured, signInWithGoogle, signOutUser, subscribeToAuthState } from "./firebase";
+import { auth, db, isFirebaseConfigured, signInWithGoogle, signInWithEmail, registerWithEmail, resetPassword, signOutUser, ensureAnonymousFirebaseUid, subscribeToAuthState, getDocsWithTimeout, handleFirestoreError, OperationType, formatFirebaseAuthError, requestFcmToken, subscribeToForegroundFcmMessages } from "./firebase";
 import { motion, AnimatePresence } from "motion/react";
 import { ConnectionStatusIndicator } from "./components/ConnectionStatusIndicator";
 import { useConnectionStatus } from "./hooks/useConnectionStatus";
@@ -132,6 +152,7 @@ import {
   Smartphone,
   Fingerprint,
   FileCheck2,
+  FileText,
   Cloud,
   CloudUpload,
   Database,
@@ -148,7 +169,10 @@ import {
   Eye,
   Mic,
   Volume2,
-  FlaskConical
+  FlaskConical,
+  Mail,
+  ArrowUpDown,
+  Gauge
 } from "lucide-react";
 import {
   initNativeInteractions,
@@ -178,7 +202,7 @@ export const cleanArabicPhone = (phoneStr: string) => {
 };
 
 // Permanent single official live application URL (الرابط الرسمي والوحيد المعتمد للتطبيق)
-export const OFFICIAL_APP_URL = "https://ais-pre-oqwx6mdzcwvrhadryzbxjt-13849160368.europe-west1.run.app";
+export const OFFICIAL_APP_URL = "https://mandoubak-med-1.vercel.app";
 
 function getAppLiveUrl(): string {
   // Always and strictly return the single official verified application link
@@ -186,7 +210,7 @@ function getAppLiveUrl(): string {
 }
 
 function getAppDisplayDomain(): string {
-  return "ais-pre-oqwx6mdzcwvrhadryzbxjt-13849160368.europe-west1.run.app";
+  return "mandoubak-med-1.vercel.app";
 }
 
 function formatWhatsAppPhone(phoneStr: string): string {
@@ -266,7 +290,12 @@ export default function App() {
   // Dr. Belal Profile Avatar state
   const [drProfileAvatar, setDrProfileAvatar] = useState<string>(() => {
     try {
-      return localStorage.getItem("mandoubak_dr_avatar") || drBelalProfileImg;
+      const saved = localStorage.getItem("mandoubak_dr_avatar");
+      if (!saved || saved === "/app-logo.png" || saved === "/app-logo.jpg") {
+        if (saved) localStorage.removeItem("mandoubak_dr_avatar");
+        return drBelalProfileImg;
+      }
+      return saved;
     } catch {
       return drBelalProfileImg;
     }
@@ -374,37 +403,77 @@ export default function App() {
   const [googleUser, setGoogleUser] = useState<any>(null);
 
   useEffect(() => {
-    fetch('/api/me')
-      .then(res => res.json())
-      .then(data => setGoogleUser(data.user))
-      .catch(() => setGoogleUser(null));
+    let cancelled = false;
+    const verifySession = async () => {
+      try {
+        if (auth && typeof auth.authStateReady === "function") {
+          await auth.authStateReady();
+        }
+        const currentFbUser = auth?.currentUser;
+        if (!currentFbUser || currentFbUser.isAnonymous) {
+          if (!cancelled) setGoogleUser(null);
+          return;
+        }
+
+        await currentFbUser.getIdToken();
+        const res = await fetch('/api/me', { silentNetworkLog: true });
+        if (!res.ok) {
+          if (!cancelled) setGoogleUser(null);
+          return;
+        }
+        const data = await res.json();
+        if (!cancelled) setGoogleUser(data?.user || null);
+      } catch {
+        if (!cancelled) setGoogleUser(null);
+      }
+    };
+    verifySession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // User Confirmation & Access Control States
   const [pendingApprovalUser, setPendingApprovalUser] = useState<User | null>(() => {
     try {
+      const savedPending = localStorage.getItem("mandoubak_pending_user");
+      if (savedPending) {
+        const parsedPending = JSON.parse(savedPending);
+        if (parsedPending && typeof parsedPending === "object" && (parsedPending.isApproved === false || parsedPending.status === "pending_approval")) {
+          return parsedPending;
+        }
+      }
       const saved = localStorage.getItem("mandoubak_user");
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === "object" && (parsed.isApproved === false || parsed.status === "pending_approval")) {
+        const isBelalAdmin =
+          parsed &&
+          typeof parsed === "object" &&
+          (parsed.role === "rep" ||
+            parsed.role === "admin" ||
+            (parsed.email && parsed.email.toLowerCase().includes("belalalqaisi")) ||
+            (parsed.phone && parsed.phone.includes("776600049")));
+        if (!isBelalAdmin && parsed && typeof parsed === "object" && (parsed.isApproved === false || parsed.status === "pending_approval")) {
           return parsed;
         }
       }
     } catch (e) {}
     return null;
   });
+  const [firestoreUsersDenied, setFirestoreUsersDenied] = useState(false);
   const [confirmationCodeInput, setConfirmationCodeInput] = useState("");
   const [isVerifyingCode, setIsVerifyingCode] = useState(false);
   const [isCheckingApprovalStatus, setIsCheckingApprovalStatus] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings>({
     requireApprovalForNewClients: true,
+    requireApprovalForNewAccounts: true,
     singlePhonePerDevice: true,
     autoApproveKnownNumbers: true,
     enableVisitTracking: true
   });
   const [clientApprovalFilter, setClientApprovalFilter] = useState<"all" | "pending" | "approved" | "suspended">("all");
 
-  // Automatically persist user session to localStorage whenever user state updates
+  // Automatically persist user session & pending approval session to localStorage
   useEffect(() => {
     try {
       if (user) {
@@ -417,11 +486,38 @@ export default function App() {
     }
   }, [user]);
 
+  useEffect(() => {
+    try {
+      if (pendingApprovalUser) {
+        localStorage.setItem("mandoubak_pending_user", JSON.stringify(pendingApprovalUser));
+      } else {
+        localStorage.removeItem("mandoubak_pending_user");
+      }
+    } catch (e) {
+      console.warn("Error syncing pendingApprovalUser to localStorage", e);
+    }
+  }, [pendingApprovalUser]);
+
   // Firebase Auth listener for persistent Google Sign-In & Firestore synchronization
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     const unsubscribe = subscribeToAuthState(async (firebaseUser) => {
+      if (!firebaseUser) {
+        clearAppSessionToken();
+        setGoogleUser(null);
+        return;
+      }
       if (firebaseUser) {
+        if (!firebaseUser.isAnonymous) {
+          try {
+            await firebaseUser.getIdToken();
+          } catch {}
+          setGoogleUser({
+            name: firebaseUser.displayName,
+            email: firebaseUser.email,
+            picture: firebaseUser.photoURL,
+          });
+        }
         const userEmail = (firebaseUser.email || "").toLowerCase().trim();
         const isRep = userEmail === "belalalqaisi55@gmail.com" || userEmail.startsWith("belalalqaisi55") || userEmail.includes("belalalqaisi");
         
@@ -436,7 +532,27 @@ export default function App() {
             const userDocRef = doc(db, "users", isRep ? "u_rep" : firebaseUser.uid);
             const userDocSnap = await getDoc(userDocRef);
             if (userDocSnap.exists()) {
-              const fireData = userDocSnap.data() as User;
+              const fireData = { ...userDocSnap.data(), id: userDocSnap.id } as User;
+              if (isRep) {
+                setPendingApprovalUser(null);
+                setUser({
+                  ...fireData,
+                  id: "u_rep",
+                  role: "rep",
+                  email: fireData.email || "belalalqaisi55@gmail.com",
+                  isApproved: true,
+                  status: "approved",
+                });
+                return;
+              }
+              if (fireData.status === "suspended") {
+                return;
+              }
+              if (fireData.isApproved === false || fireData.status === "pending_approval") {
+                setPendingApprovalUser(fireData);
+                return;
+              }
+              setPendingApprovalUser(null);
               setUser(fireData);
               return;
             }
@@ -454,8 +570,21 @@ export default function App() {
 
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
+  const [showAdminSetupCard, setShowAdminSetupCard] = useState(false);
+  const [claimAdminPasscode, setClaimAdminPasscode] = useState("");
   const [isVerifying, setIsVerifying] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
+  const [loginMethod, setLoginMethod] = useState<"phone" | "email">("phone");
+  const [emailAuthMode, setEmailAuthMode] = useState<"login" | "register">("login");
+  const [emailInput, setEmailInput] = useState("");
+  const [emailPassword, setEmailPassword] = useState("");
+  const [emailRegForm, setEmailRegForm] = useState({
+    name: "",
+    role: "pharmacy" as "pharmacy" | "doctor",
+    entityName: "",
+    phone: "",
+    location: "",
+  });
   const [regForm, setRegForm] = useState({
     name: "",
     role: "pharmacy" as "pharmacy" | "doctor" | "rep",
@@ -463,9 +592,18 @@ export default function App() {
     location: "",
   });
 
+  // Secret CV Route detection (accessible by direct QR code scan without requiring login)
+  const isSecretCVRoute = typeof window !== "undefined" && (
+    window.location.pathname === "/cv/belal-cv-secret-link" ||
+    window.location.pathname.startsWith("/cv") ||
+    window.location.search.includes("view=cv") ||
+    window.location.hash.includes("cv")
+  );
+
   // Navigation state
-  const [activeTab, setActiveTab] = useState<"sheet" | "history" | "reports" | "visits" | "notifications" | "scientific" | "games" | "agreements" | "complaints" | "pediatric" | "loyalty" | "flash" | "exams" | "analytics" | "maps">("sheet");
-  const [repTab, setRepTab] = useState<"orders" | "inventory" | "catalog" | "clients" | "visits" | "notifications" | "scientific" | "games" | "agreements" | "complaints" | "pediatric" | "loyalty" | "flash" | "exams" | "analytics" | "maps">("orders");
+  const [activeTab, setActiveTab] = useState<"sheet" | "history" | "reports" | "visits" | "notifications" | "scientific" | "games" | "agreements" | "complaints" | "docs" | "pediatric" | "loyalty" | "flash" | "exams" | "analytics" | "maps">("sheet");
+  const [repTab, setRepTab] = useState<"orders" | "inventory" | "archive" | "catalog" | "clients" | "permissions" | "visits" | "notifications" | "scientific" | "games" | "agreements" | "complaints" | "docs" | "pediatric" | "loyalty" | "flash" | "exams" | "analytics" | "maps" | "status">("orders");
+  const [focusedPermissionUserId, setFocusedPermissionUserId] = useState<string | null>(null);
   const [visitViewMode, setVisitViewMode] = useState<"list" | "map">("list");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -612,6 +750,13 @@ export default function App() {
   const [pushPermission, setPushPermission] = useState<NotificationPermission>(
     typeof window !== "undefined" && "Notification" in window ? window.Notification.permission : "default"
   );
+  const [fcmToken, setFcmToken] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("mandoubak_fcm_token");
+    } catch {
+      return null;
+    }
+  });
   const [knownNotifIds, setKnownNotifIds] = useState<Set<string>>(new Set());
 
   // App Modals & Gemini Chat Modal States
@@ -633,6 +778,7 @@ export default function App() {
     const biometricOn = localStorage.getItem("mandoubak_biometric_lock") === "true";
     return hasUser && biometricOn;
   });
+  const [isCVPageVisible, setIsCVPageVisible] = useState(false);
 
   // Scientific drug search states
   const [searchDrugQuery, setSearchDrugQuery] = useState("");
@@ -640,10 +786,36 @@ export default function App() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
 
-  // Data states
-  const [products, setProducts] = useState<Product[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
+  // Data states (instantly initialized from local cache for 0ms load time)
+  const [products, setProducts] = useState<Product[]>(() => {
+    try {
+      const cached = localStorage.getItem("mandoubak_local_products");
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (e) {}
+    return DEFAULT_PRODUCTS;
+  });
+  const [orders, setOrders] = useState<Order[]>(() => {
+    try {
+      const cached = localStorage.getItem("mandoubak_local_orders");
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (e) {}
+    return [];
+  });
   const [orderStatusFilter, setOrderStatusFilter] = useState<"all" | "pending" | "approved" | "completed" | "cancelled">("all");
+  const [orderSearchQuery, setOrderSearchQuery] = useState("");
+  const [orderEntityFilter, setOrderEntityFilter] = useState("");
+  const [orderClientFilter, setOrderClientFilter] = useState("");
+  const [orderDatePreset, setOrderDatePreset] = useState<"all" | "today" | "week" | "month" | "custom">("all");
+  const [orderDateFrom, setOrderDateFrom] = useState("");
+  const [orderDateTo, setOrderDateTo] = useState("");
+  const [orderSortBy, setOrderSortBy] = useState<"newest" | "oldest" | "entityName" | "clientName">("newest");
+  const [showOrderResponseStats, setShowOrderResponseStats] = useState(true);
   const [orderToPrint, setOrderToPrint] = useState<Order | null>(null);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
 
@@ -651,8 +823,30 @@ export default function App() {
     setOrderToPrint(order);
     setIsPrintModalOpen(true);
   };
-  const [stockReports, setStockReports] = useState<StockReport[]>([]);
-  const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
+  const [stockReports, setStockReports] = useState<StockReport[]>(() => {
+    try {
+      const cached = localStorage.getItem("mandoubak_local_stock_reports");
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (e) {}
+    return [];
+  });
+  const [registeredUsers, setRegisteredUsers] = useState<User[]>(() => {
+    const isInitialPrivileged = user?.role === "rep" || user?.role === "admin";
+    if (!isInitialPrivileged) return [];
+    try {
+      const cached = localStorage.getItem("mandoubak_local_clients");
+      if (cached !== null) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      }
+    } catch (e) {}
+    return DEFAULT_CLIENTS;
+  });
   const [agreements, setAgreements] = useState<Agreement[]>([]);
   const [complaints, setComplaints] = useState<Complaint[]>([]);
   // Client Management States
@@ -805,25 +999,55 @@ export default function App() {
     setOrderInputs(prev => ({ ...prev, [productId]: next === 0 && delta < 0 ? "" : next.toString() }));
   };
 
-  // Low Stock report dashboard states
-  const [lowStockSearch, setLowStockSearch] = useState("");
-  const [lowStockFilter, setLowStockFilter] = useState<"all" | "critical" | "warning">("all");
-  const [lowStockSort, setLowStockSort] = useState<"severity" | "recent">("severity");
-  const [quickRestockItem, setQuickRestockItem] = useState<StockReport | null>(null);
-  const [quickRestockQty, setQuickRestockQty] = useState("");
+  // Client-side configurable low stock threshold for Product Card warning badges & AlertsDashboard
+  const [lowStockThreshold, setLowStockThreshold] = useState<number>(() => loadClientLowStockThreshold());
+  const [showOnlyLowStockCatalog, setShowOnlyLowStockCatalog] = useState(false);
+
+  useEffect(() => {
+    saveClientLowStockThreshold(lowStockThreshold);
+  }, [lowStockThreshold]);
+
+  const latestStockReportsByProduct = useMemo(
+    () => getLatestStockReportsByProduct(stockReports),
+    [stockReports]
+  );
 
   // Catalog manager input (for representative)
   const [newProductForm, setNewProductForm] = useState({
     name: "",
     description: "",
+    activeIngredient: "",
     category: "عام",
     price: "",
     bonus: "",
     unit: "علبة",
+    stock: "",
+    lowStockThreshold: "",
   });
 
   // Product categories management
   const [isCategoryManagerOpen, setIsCategoryManagerOpen] = useState(false);
+  const [aiClassifyingCatalog, setAiClassifyingCatalog] = useState(false);
+  const [aiApplyingCatalog, setAiApplyingCatalog] = useState(false);
+  const [aiSingleSuggestingId, setAiSingleSuggestingId] = useState<string | null>(null);
+  const [aiShowOnlyChanges, setAiShowOnlyChanges] = useState(true);
+  const [aiApplyDetectedIngredient, setAiApplyDetectedIngredient] = useState(true);
+  const [aiAllowNewCategories, setAiAllowNewCategories] = useState(true);
+  const [aiClassificationScope, setAiClassificationScope] = useState<"general" | "all" | null>(null);
+  const [aiCatalogSuggestions, setAiCatalogSuggestions] = useState<
+    Array<{
+      id: string;
+      productName: string;
+      currentCategory: string;
+      suggestedCategory: string;
+      isNewCategory?: boolean;
+      detectedActiveIngredient: string;
+      currentActiveIngredient?: string;
+      confidence: string;
+      reason: string;
+      selected: boolean;
+    }>
+  >([]);
   const [availableCategories, setAvailableCategories] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem("mandoubak_product_categories");
@@ -860,6 +1084,7 @@ export default function App() {
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [isDownloadApkModalOpen, setIsDownloadApkModalOpen] = useState(false);
   const [isGoogleChatOpen, setIsGoogleChatOpen] = useState(false);
+  const [isCVBarcodeModalOpen, setIsCVBarcodeModalOpen] = useState(false);
   
   // Firebase Remote Config A/B Testing Onboarding States
   const [isOnboardingOpen, setIsOnboardingOpen] = useState<boolean>(() => {
@@ -929,6 +1154,20 @@ export default function App() {
     setErrorMsg(msg);
     nativeVibrate(60);
     setTimeout(() => setErrorMsg(""), 4000);
+  };
+
+  const handleAddToOrder = (scannedProduct: Product, quantityToAdd: number) => {
+    const currentQty = Number(orderInputs[scannedProduct.id] || 0);
+    const newQty = currentQty + quantityToAdd;
+    const updatedOrder = {
+      ...orderInputs,
+      [scannedProduct.id]: String(newQty),
+    };
+    setOrderInputs(updatedOrder);
+    try {
+      localStorage.setItem("mandoubak_draft_order", JSON.stringify(updatedOrder));
+    } catch (e) {}
+    showSuccess(`تمت إضافة ${quantityToAdd} ${scannedProduct.unit || "علبة"} من (${scannedProduct.name}) إلى الطلبية بنجاح! 🛒`);
   };
 
 
@@ -1003,11 +1242,10 @@ export default function App() {
         setActiveTab("complaints");
         setRepTab("complaints");
       } else if (actionId === "view_clients") {
-        setActiveTab("clients");
         setRepTab("clients");
       } else if (actionId === "view_reports") {
         setActiveTab("reports");
-        setRepTab("reports");
+        setRepTab("inventory");
       }
     });
 
@@ -1062,31 +1300,73 @@ export default function App() {
     };
   }, []);
 
+  const orcidSyncDoneRef = useRef<boolean>(false);
+  const fcmRegisterInFlightRef = useRef<Promise<void> | null>(null);
+  const lastRegisteredFcmRef = useRef<{ key: string; at: number } | null>(null);
+  const userDataFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const lastUserDataFetchMetaRef = useRef<{ userId: string; at: number }>({ userId: "", at: 0 });
+  const settingsFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const lastSettingsFetchAtRef = useRef<number>(0);
+
+  // Handle pending product addition if coming from CV page
+  useEffect(() => {
+    if (user && user.id === "u_rep" && !user.orcidId && !orcidSyncDoneRef.current) {
+      orcidSyncDoneRef.current = true;
+      updateUserProfile({
+        userId: user.id,
+        orcidId: "https://orcid.org/0009-0006-1638-1313"
+      });
+    }
+  }, [user?.id, user?.orcidId]);
+
+  useEffect(() => {
+    if (isCVPageVisible) {
+      const pending = localStorage.getItem("pending_add_product");
+      if (pending) {
+        try {
+          const { product, quantity } = JSON.parse(pending);
+          handleAddToOrder(product, quantity);
+          localStorage.removeItem("pending_add_product");
+        } catch (e) {
+          console.error("Error processing pending product:", e);
+        }
+      }
+    }
+  }, [isCVPageVisible]);
+
   // Fetch initial data & subscribe to real-time settings / avatar sync
   useEffect(() => {
     fetchProducts();
-    fetchAllRegisteredUsers();
     fetchAppSettings();
+    let initialUserSyncTimer: ReturnType<typeof setTimeout> | null = null;
     if (user) {
-      fetchUserSpecificData();
+      if (user.role === "rep" || user.role === "admin") {
+        fetchAllRegisteredUsers({ silent: true });
+      }
+      // Stagger initial user data sync slightly to avoid bursting the upstream proxy rate limit on mount
+      initialUserSyncTimer = setTimeout(() => {
+        fetchUserSpecificData(true);
+      }, 350);
     }
 
     // Real-time synchronization of Dr. Belal's profile avatar across all open devices and links
     let unsubscribeSettings: (() => void) | null = null;
     let unsubscribeOrders: (() => void) | null = null;
     let unsubscribeStockReports: (() => void) | null = null;
+    let unsubscribeUsers: (() => void) | null = null;
+    let unsubscribeSelfUser: (() => void) | null = null;
 
     if (isFirebaseConfigured && db) {
       try {
         unsubscribeSettings = onSnapshot(doc(db, "settings", "app_config"), (snap) => {
           if (snap.exists()) {
             const snapData = snap.data() as AppSettings;
-            if (snapData && snapData.drProfileAvatar) {
+            if (snapData && snapData.drProfileAvatar && snapData.drProfileAvatar !== "/app-logo.png" && snapData.drProfileAvatar !== "/app-logo.jpg") {
               setDrProfileAvatar(snapData.drProfileAvatar);
               try {
                 localStorage.setItem("mandoubak_dr_avatar", snapData.drProfileAvatar);
               } catch (e) {}
-            } else if (snapData && snapData.drProfileAvatar === "") {
+            } else if (snapData && (snapData.drProfileAvatar === "" || snapData.drProfileAvatar === "/app-logo.png" || snapData.drProfileAvatar === "/app-logo.jpg")) {
               setDrProfileAvatar(drBelalProfileImg);
               try {
                 localStorage.removeItem("mandoubak_dr_avatar");
@@ -1099,6 +1379,30 @@ export default function App() {
               try {
                 localStorage.setItem("mandoubak_product_categories", JSON.stringify(snapData.productCategories));
               } catch (e) {}
+            }
+
+            // Real-time synchronization of security/approval settings
+            if (snapData && typeof snapData.requireApprovalForNewClients === "boolean") {
+              setAppSettings((prev) => ({
+                ...prev,
+                requireApprovalForNewClients: snapData.requireApprovalForNewClients,
+                requireApprovalForNewAccounts:
+                  typeof snapData.requireApprovalForNewAccounts === "boolean"
+                    ? snapData.requireApprovalForNewAccounts
+                    : snapData.requireApprovalForNewClients,
+                singlePhonePerDevice:
+                  typeof snapData.singlePhonePerDevice === "boolean"
+                    ? snapData.singlePhonePerDevice
+                    : prev.singlePhonePerDevice,
+                autoApproveKnownNumbers:
+                  typeof snapData.autoApproveKnownNumbers === "boolean"
+                    ? snapData.autoApproveKnownNumbers
+                    : prev.autoApproveKnownNumbers,
+                enableVisitTracking:
+                  typeof snapData.enableVisitTracking === "boolean"
+                    ? snapData.enableVisitTracking
+                    : prev.enableVisitTracking,
+              }));
             }
 
             // Real-time synchronization of category colors
@@ -1116,33 +1420,194 @@ export default function App() {
           console.warn("Settings realtime sync notice:", err.message);
         });
 
-        // Real-time synchronization of orders
-        unsubscribeOrders = onSnapshot(collection(db, "orders"), (snap) => {
-          const ordersList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
-          setOrders(ordersList);
-          try {
-            localStorage.setItem("mandoubak_local_orders", JSON.stringify(ordersList));
-          } catch (e) {}
-        });
+        // Real-time synchronization of orders (role-scoped to respect Firestore rules)
+        const ordersQuery =
+          user?.role === "rep" || user?.role === "admin"
+            ? collection(db, "orders")
+            : query(collection(db, "orders"), where("clientId", "==", user?.id || ""));
+
+        unsubscribeOrders = onSnapshot(
+          ordersQuery,
+          (snap) => {
+            const hasRemovals = snap.docChanges().some((c) => c.type === "removed");
+            if (!snap.empty || hasRemovals) {
+              const ordersList = snap.docs
+                .map((d) => ({ id: d.id, ...d.data() } as Order))
+                .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+              setOrders(ordersList);
+              try {
+                localStorage.setItem("mandoubak_local_orders", JSON.stringify(ordersList));
+              } catch (e) {}
+            }
+          },
+          (err) => {
+            console.warn("Orders realtime sync notice:", err.message);
+          }
+        );
 
         // Real-time synchronization of stock reports
-        unsubscribeStockReports = onSnapshot(collection(db, "stockReports"), (snap) => {
-          const reportsList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as StockReport));
-          setStockReports(reportsList);
-          try {
-            localStorage.setItem("mandoubak_local_stock_reports", JSON.stringify(reportsList));
-          } catch (e) {}
-        });
+        const reportsQuery =
+          user?.role === "rep" || user?.role === "admin"
+            ? collection(db, "stockReports")
+            : query(collection(db, "stockReports"), where("clientId", "==", user?.id || ""));
+
+        unsubscribeStockReports = onSnapshot(
+          reportsQuery,
+          (snap) => {
+            if (!snap.empty) {
+              const reportsList = snap.docs.map((d) => ({ id: d.id, ...d.data() } as StockReport));
+              setStockReports(reportsList);
+              try {
+                localStorage.setItem("mandoubak_local_stock_reports", JSON.stringify(reportsList));
+              } catch (e) {}
+            }
+          },
+          (err) => {
+            console.warn("Stock reports realtime sync notice:", err.message);
+          }
+        );
+
+        // Real-time synchronization of new doctor/pharmacy registrations for Representative
+        if (user?.role === "rep" || user?.role === "admin") {
+          unsubscribeUsers = onSnapshot(
+            collection(db, "users"),
+            (snap) => {
+              setFirestoreUsersDenied(false);
+              if (!snap.empty) {
+                const defaultClientIds = new Set(["c_1", "c_2", "c_3", "c_4", "c_5"]);
+                const deletedKeys = getDeletedClientKeys();
+                const fsUsers = snap.docs
+                  .map((d) => ({ id: d.id, ...d.data() } as User))
+                  .filter((u) => {
+                    if (!u || defaultClientIds.has(u.id)) return false;
+                    if (u.role !== "rep" && u.id !== "u_rep") {
+                      if (deletedKeys.has(u.id) || (u.phone && deletedKeys.has(u.phone))) {
+                        return false;
+                      }
+                    }
+                    return true;
+                  });
+                setRegisteredUsers((prev) => {
+                  const mergedMap = new Map<string, User>();
+                  prev.forEach((u) => {
+                    if (u?.id) mergedMap.set(u.id, u);
+                  });
+                  fsUsers.forEach((u) => {
+                    if (u?.id) mergedMap.set(u.id, { ...(mergedMap.get(u.id) || {}), ...u });
+                  });
+                  const mergedList = Array.from(mergedMap.values());
+                  try {
+                    localStorage.setItem("mandoubak_local_clients", JSON.stringify(mergedList));
+                  } catch (e) {}
+                  return mergedList;
+                });
+              }
+            },
+            (err) => {
+              if (err?.code === "permission-denied" || String(err?.message || "").toLowerCase().includes("permission")) {
+                setFirestoreUsersDenied(true);
+              }
+              console.warn("Users realtime sync notice:", err.message);
+            }
+          );
+        } else if (user?.id) {
+          unsubscribeSelfUser = onSnapshot(
+            doc(db, "users", user.id),
+            (snap) => {
+              if (snap.exists()) {
+                const remoteData = snap.data() as Partial<User>;
+                setUser((prev) => {
+                  if (!prev || prev.id !== snap.id) return prev;
+                  if (JSON.stringify(prev.permissions || null) === JSON.stringify(remoteData.permissions || null)) {
+                    return prev;
+                  }
+                  const merged = { ...prev, permissions: remoteData.permissions };
+                  try {
+                    localStorage.setItem("mandoubak_user", JSON.stringify(merged));
+                  } catch (e) {}
+                  return merged;
+                });
+              }
+            },
+            (err) => {
+              console.warn("Self user permissions sync notice:", err.message);
+            }
+          );
+        }
 
       } catch (e) {}
     }
 
+    // Periodic background refresh for rep so registrations and notifications always stay in sync cleanly
+    let repRefreshInterval: ReturnType<typeof setInterval> | null = null;
+    let isCancelled = false;
+    let consecutivePollMisses = 0;
+    let lastPollAttemptAt = 0;
+    const pollBaseMs = isFirebaseConfigured && db ? 60000 : 45000;
+    if (user?.role === "rep" || user?.role === "admin") {
+      repRefreshInterval = setInterval(() => {
+        if (isCancelled) return;
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+        // Back off cleanly when backend is temporarily unavailable instead of piling up overlapping requests
+        const minGapMs = consecutivePollMisses > 0 ? Math.min(120000, pollBaseMs * (consecutivePollMisses + 1)) : pollBaseMs - 2000;
+        const now = Date.now();
+        if (now - lastPollAttemptAt < minGapMs) return;
+        lastPollAttemptAt = now;
+
+        void Promise.all([
+          fetchAllRegisteredUsers({ silent: true }),
+          fetchNotificationsWithFallback({ silent: true }),
+        ]).then(([, notifsOk]) => {
+          if (notifsOk) {
+            consecutivePollMisses = 0;
+          } else {
+            consecutivePollMisses = Math.min(3, consecutivePollMisses + 1);
+          }
+        });
+      }, pollBaseMs);
+    }
+
     return () => {
+      isCancelled = true;
+      if (initialUserSyncTimer) clearTimeout(initialUserSyncTimer);
       if (unsubscribeSettings) unsubscribeSettings();
       if (unsubscribeOrders) unsubscribeOrders();
       if (unsubscribeStockReports) unsubscribeStockReports();
+      if (unsubscribeUsers) unsubscribeUsers();
+      if (unsubscribeSelfUser) unsubscribeSelfUser();
+      if (repRefreshInterval) clearInterval(repRefreshInterval);
     };
-  }, [user]);
+  }, [user?.id, user?.role]);
+
+  // Real-time auto-unlock for pending accounts once Dr. Belal approves them in Firestore
+  useEffect(() => {
+    if (user || !pendingApprovalUser?.id || !isFirebaseConfigured || !db) return;
+    let active = true;
+    const unsubPending = onSnapshot(
+      doc(db, "users", pendingApprovalUser.id),
+      (snap) => {
+        if (!active || !snap.exists()) return;
+        const remote = { id: snap.id, ...snap.data() } as User;
+        if (remote.isApproved === true || remote.status === "approved") {
+          setPendingApprovalUser(null);
+          setUser(remote);
+          try {
+            localStorage.setItem("mandoubak_user", JSON.stringify(remote));
+          } catch {}
+          showSuccess("تهانينا! تم اعتماد حسابك من قبل المندوب د/ بلال القيسي 🎉");
+        }
+      },
+      () => {
+        // Ignore listener notice if not signed in as owner yet
+      }
+    );
+    return () => {
+      active = false;
+      unsubPending();
+    };
+  }, [user, pendingApprovalUser?.id]);
 
   // Fetch Firebase Remote Config for A/B Testing Onboarding Flow
   useEffect(() => {
@@ -1184,53 +1649,46 @@ export default function App() {
       });
 
       if (res.success) {
-        // 1. Try saved user from localStorage
-        const savedUserStr = localStorage.getItem("pharma_user");
-        if (savedUserStr) {
-          try {
-            const parsed = JSON.parse(savedUserStr);
-            if (parsed && parsed.phone) {
-              setUser(parsed);
-              showSuccess(`مرحباً بعودتك، ${parsed.name}! 🔐✓`);
-              return;
-            }
-          } catch (e) {}
+        // 1. Restore verified existing session if the user has an active non-anonymous Firebase Auth session
+        if (auth?.currentUser && !auth.currentUser.isAnonymous) {
+          const savedUserStr = localStorage.getItem("mandoubak_user") || localStorage.getItem("pharma_user");
+          if (savedUserStr) {
+            try {
+              const parsed = JSON.parse(savedUserStr);
+              if (parsed && parsed.id && parsed.isApproved !== false && parsed.status !== "suspended") {
+                setUser(parsed);
+                setPendingApprovalUser(null);
+                showSuccess(`مرحباً بعودتك، ${parsed.name}! 🔐✓`);
+                return;
+              }
+            } catch {}
+          }
         }
 
-        // 2. Try bound device phone if registered
-        const boundPhone = localStorage.getItem("mandoubak_bound_phone");
-        if (boundPhone && registeredUsers.length > 0) {
-          const match = registeredUsers.find((u) => u.phone === boundPhone);
-          if (match) {
-            setUser(match);
-            localStorage.setItem("pharma_user", JSON.stringify(match));
-            showSuccess(`مرحباً ${match.name}! تم الدخول بالبصمة بنجاح 🔐✓`);
+        // 2. For previously bound client phones (non-admin), re-authenticate cleanly with backend API
+        const boundPhone = localStorage.getItem("mandoubak_bound_phone") || "";
+        const boundDigits = cleanArabicPhone(boundPhone);
+        if (boundDigits.length >= 6 && !boundDigits.endsWith("776600049")) {
+          const loginRes = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ phone: boundDigits }),
+            silentNetworkLog: true,
+          });
+          const loginData = await loginRes.json().catch(() => null);
+          if (loginRes.ok && loginData?.user && loginData.user.isApproved !== false && loginData.user.status !== "suspended") {
+            if (loginData.sessionToken) {
+              setAppSessionToken(loginData.sessionToken);
+            }
+            setUser(loginData.user);
+            setPendingApprovalUser(null);
+            localStorage.setItem("mandoubak_user", JSON.stringify(loginData.user));
+            showSuccess(`مرحباً ${loginData.user.name}! تم الدخول بالبصمة بنجاح 🔐✓`);
             return;
           }
         }
 
-        // 3. Fallback to primary rep or default approved user
-        const primaryUser = registeredUsers.find((u) => u.role === "rep") || registeredUsers[0];
-        if (primaryUser) {
-          setUser(primaryUser);
-          localStorage.setItem("pharma_user", JSON.stringify(primaryUser));
-          showSuccess(`مرحباً ${primaryUser.name}! تم التحقق بالبصمة 🔐✓`);
-        } else {
-          const defaultRep: User = {
-            id: "u_rep_master",
-            name: "د/ بلال القيسي (المندوب الطبي)",
-            phone: "776600049",
-            role: "rep",
-            entityName: "شركة العالمية للأدوية",
-            location: "صنعاء / اليمن",
-            isApproved: true,
-            status: "approved",
-            createdAt: new Date().toISOString(),
-          };
-          setUser(defaultRep);
-          localStorage.setItem("pharma_user", JSON.stringify(defaultRep));
-          showSuccess(`مرحباً د/ بلال القيسي! تم التحقق بالبصمة 🔐✓`);
-        }
+        showError("يرجى تسجيل الدخول برقم الهاتف وكلمة المرور أو بحساب Google أولاً قبل استخدام الدخول بالبصمة.");
       } else if (!res.cancelled) {
         showError(res.error || "فشل التحقق من البصمة");
       }
@@ -1264,15 +1722,217 @@ export default function App() {
 
   // Auto-polling for real-time background notifications & data updates (smart visibility aware)
   useEffect(() => {
-    if (!user) return;
+    if (!user?.id) return;
+    const syncIntervalMs = isFirebaseConfigured && db ? 90000 : 60000;
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return; // Don't burn CPU/battery when phone is locked or tab is in background
       }
       fetchUserSpecificData(true);
-    }, 45000); // Efficient 45s interval
+    }, syncIntervalMs);
     return () => clearInterval(interval);
-  }, [user]);
+  }, [user?.id]);
+
+  const persistFcmToken = async (targetUser: User, token: string) => {
+    if (!token) return;
+    try {
+      localStorage.setItem("mandoubak_fcm_token", token);
+    } catch {
+      // Ignore storage errors
+    }
+    setFcmToken(token);
+
+    const registrationKey = `${targetUser.id}:${token}`;
+    const now = Date.now();
+    let alreadyRegisteredInSession = false;
+    if (
+      lastRegisteredFcmRef.current &&
+      lastRegisteredFcmRef.current.key === registrationKey &&
+      now - lastRegisteredFcmRef.current.at < 10 * 60 * 1000
+    ) {
+      alreadyRegisteredInSession = true;
+    } else {
+      try {
+        const cachedSessionKey = sessionStorage.getItem("mandoubak_fcm_registered_key");
+        const cachedSessionAt = Number(sessionStorage.getItem("mandoubak_fcm_registered_at") || "0");
+        if (cachedSessionKey === registrationKey && now - cachedSessionAt < 10 * 60 * 1000) {
+          alreadyRegisteredInSession = true;
+          lastRegisteredFcmRef.current = { key: registrationKey, at: cachedSessionAt };
+        }
+      } catch {}
+    }
+
+    if (alreadyRegisteredInSession) {
+      return;
+    }
+
+    lastRegisteredFcmRef.current = { key: registrationKey, at: now };
+    try {
+      sessionStorage.setItem("mandoubak_fcm_registered_key", registrationKey);
+      sessionStorage.setItem("mandoubak_fcm_registered_at", String(now));
+    } catch {}
+
+    const nowIso = new Date().toISOString();
+    const mergedTokens = Array.from(
+      new Set([token, ...(Array.isArray(targetUser.fcmTokens) ? targetUser.fcmTokens : [])])
+    ).slice(0, 10);
+    const updatedUserWithToken: User = {
+      ...targetUser,
+      fcmToken: token,
+      fcmTokens: mergedTokens,
+      fcmUpdatedAt: nowIso,
+    };
+
+    if (user?.id === targetUser.id) {
+      setUser((prev) =>
+        prev && prev.id === targetUser.id
+          ? { ...prev, fcmToken: token, fcmTokens: mergedTokens, fcmUpdatedAt: nowIso }
+          : prev
+      );
+    }
+
+    const res = await fetch("/api/fcm/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: targetUser.id, token }),
+      silentNetworkLog: true,
+    }).catch((err) => {
+      console.warn("FCM server register notice:", err);
+      return null;
+    });
+
+    // If rate limited, allow future retry after cooldown instead of marking permanently done
+    if (res && res.status === 429) {
+      lastRegisteredFcmRef.current = null;
+      try {
+        sessionStorage.removeItem("mandoubak_fcm_registered_key");
+      } catch {}
+    }
+
+    await syncToFirebase("users", "set", targetUser.id, updatedUserWithToken).catch((err) =>
+      console.warn("FCM Firestore sync notice:", err)
+    );
+  };
+
+  const registerDeviceFcmToken = async (targetUser: User) => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (window.Notification.permission !== "granted") return;
+    if (fcmRegisterInFlightRef.current) {
+      return fcmRegisterInFlightRef.current;
+    }
+
+    const runRegister = async () => {
+      try {
+        const token = await requestFcmToken();
+        if (!token) return;
+        await persistFcmToken(targetUser, token);
+      } catch (err) {
+        console.warn("registerDeviceFcmToken notice:", err);
+      }
+    };
+
+    const task = runRegister().finally(() => {
+      if (fcmRegisterInFlightRef.current === task) {
+        fcmRegisterInFlightRef.current = null;
+      }
+    });
+    fcmRegisterInFlightRef.current = task;
+    return task;
+  };
+
+  useEffect(() => {
+    if (!user || pushPermission !== "granted") return;
+    const timer = setTimeout(() => {
+      registerDeviceFcmToken(user);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [user?.id, pushPermission]);
+
+  useEffect(() => {
+    if (!user) return;
+    let disposed = false;
+    let cleanupNativePush: (() => Promise<void>) | null = null;
+
+    initNativePushNotifications(
+      (nativeToken) => {
+        if (!disposed) {
+          void persistFcmToken(user, nativeToken);
+        }
+      },
+      (notification) => {
+        if (disposed) return;
+        const title = notification?.title || "إشعار فوري من مندوبك";
+        const body = notification?.body || "";
+        showSuccess(body ? `${title}: ${body}` : title);
+        fetchUserSpecificData(true);
+      }
+    )
+      .then((cleanup) => {
+        if (disposed && cleanup) {
+          void cleanup();
+        } else {
+          cleanupNativePush = cleanup;
+        }
+      })
+      .catch((err) => {
+        console.warn("Native push init notice:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (cleanupNativePush) {
+        void cleanupNativePush();
+      }
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    let unsubscribeFcm: (() => void) | null = null;
+    subscribeToForegroundFcmMessages((payload: any) => {
+      if (!active) return;
+      const title = payload?.notification?.title || payload?.data?.title || "إشعار فوري من مندوبك";
+      const body = payload?.notification?.body || payload?.data?.body || payload?.data?.message || "";
+      if (body) {
+        showSuccess(`${title}: ${body}`);
+      } else {
+        showSuccess(title);
+      }
+      nativeSendNotification({
+        title,
+        body: body || title,
+        icon: "/icons/pwa-192x192.png",
+        channel: "broadcast",
+        tag: payload?.data?.notification_id || `fcm_${Date.now()}`,
+        data: payload?.data || {},
+      });
+      fetchUserSpecificData(true);
+    }).then((unsub) => {
+      if (!active) {
+        unsub();
+      } else {
+        unsubscribeFcm = unsub;
+      }
+    });
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event?.data?.type === "FCM_NOTIFICATION_CLICK") {
+        fetchUserSpecificData(true);
+      }
+    };
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    }
+
+    return () => {
+      active = false;
+      if (unsubscribeFcm) unsubscribeFcm();
+      if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+      }
+    };
+  }, [user?.id]);
 
   const requestDeviceNotificationPermission = async () => {
     if (typeof window === "undefined" || !("Notification" in window)) {
@@ -1283,11 +1943,16 @@ export default function App() {
       const perm = await window.Notification.requestPermission();
       setPushPermission(perm);
       if (perm === "granted") {
-        showSuccess("تم تفعيل وتخويل إشعارات النظام على هاتفك بنجاح! 🔔");
+        if (user) {
+          await registerDeviceFcmToken(user);
+        }
+        showSuccess("تم تفعيل وتخويل إشعارات النظام الفورية (FCM) على جهازك بنجاح! 🔔");
         try {
           new window.Notification("تطبيق مندوبك الطبي 👨‍⚕️", {
-            body: "تم تفعيل التنبيهات الفورية بنجاح. ستصلك الإشعارات والعروض على شاشة هاتفك فور إرسالها.",
-            icon: "/favicon.ico",
+            body: "تم تفعيل التنبيهات الفورية بنجاح. ستصلك الإشعارات والعروض فور إرسالها حتى عند إغلاق التطبيق.",
+            icon: "/icons/pwa-192x192.png",
+            dir: "rtl",
+            lang: "ar",
           });
         } catch (err) {
           console.error("Notification trigger error:", err);
@@ -1304,11 +1969,11 @@ export default function App() {
     try {
       let loaded: Product[] = [];
       
-      // 1. Prioritize Firestore
+      // 1. Prioritize Firestore with 2500ms timeout
       if (isFirebaseConfigured && db) {
         try {
-          const snapshot = await getDocs(collection(db, "products"));
-          const fsProducts = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Product));
+          const snapshot = await getDocsWithTimeout(collection(db, "products"), 8000);
+          const fsProducts = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Product));
           if (fsProducts.length > 0) loaded = fsProducts;
         } catch (fsErr) {
           console.warn("Firestore products fetch:", fsErr);
@@ -1325,10 +1990,13 @@ export default function App() {
         } catch (e) {}
       }
 
-      // 3. Fallback to API if still empty
+      // 3. Fallback to API if still empty (with 2500ms timeout)
       if (loaded.length === 0) {
         try {
-          const r = await fetch("/api/products");
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const r = await fetch("/api/products", { signal: controller.signal });
+          clearTimeout(timer);
           const ct = r.headers.get("content-type") || "";
           if (r.ok && ct.includes("application/json")) {
             const data = await r.json();
@@ -1362,234 +2030,330 @@ export default function App() {
   };
 
   const fetchUserSpecificData = async (isBackground = false, showToast = false) => {
+    if (userDataFetchInFlightRef.current) {
+      return userDataFetchInFlightRef.current;
+    }
+    const nowMs = Date.now();
+    const currentUserId = user?.id || "";
+    if (
+      isBackground &&
+      !showToast &&
+      lastUserDataFetchMetaRef.current.userId === currentUserId &&
+      nowMs - lastUserDataFetchMetaRef.current.at < 12000
+    ) {
+      return;
+    }
+    lastUserDataFetchMetaRef.current = { userId: currentUserId, at: nowMs };
+
+    const runUserDataSync = async () => {
     setIsSyncing(true);
     if (!isBackground) {
       setLoading(true);
     }
     try {
-      // 1. Fetch orders (with full IndexedDB sync and fallback)
-      let loadedOrders: Order[] = [];
-      try {
-        const ordersUrl = user?.role === "rep" ? "/api/orders" : `/api/orders?clientId=${user?.id}`;
-        const rOrders = await fetch(ordersUrl);
-        const ctOrders = rOrders.headers.get("content-type") || "";
-        if (rOrders.ok && ctOrders.includes("application/json")) {
-          const dOrders = await rOrders.json();
-          if (Array.isArray(dOrders)) loadedOrders = dOrders;
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "orders"));
-          const fsOrders = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Order));
-          loadedOrders = user?.role === "rep" ? fsOrders : fsOrders.filter(o => o.clientId === user?.id || (o as any).userId === user?.id);
+      // Run all user-specific data sync tasks concurrently in parallel with 3000ms timeouts
+      const ordersTask = async () => {
+        let apiOrders: Order[] = [];
+        let fsOrders: Order[] = [];
+
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const ordersUrl = user?.role === "rep" ? "/api/orders" : `/api/orders?clientId=${user?.id}`;
+          const rOrders = await fetch(ordersUrl, {
+            signal: controller.signal,
+            silentNetworkLog: true,
+          });
+          clearTimeout(timer);
+          const ctOrders = rOrders.headers.get("content-type") || "";
+          if (rOrders.ok && ctOrders.includes("application/json")) {
+            const dOrders = await rOrders.json();
+            if (Array.isArray(dOrders)) apiOrders = dOrders;
+          }
+        } catch (err) {
+          console.warn("API orders fetch notice:", err);
         }
-      } catch (err) {
+
         if (isFirebaseConfigured && db) {
           try {
-            const snapshot = await getDocs(collection(db, "orders"));
-            const fsOrders = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Order));
-            loadedOrders = user?.role === "rep" ? fsOrders : fsOrders.filter(o => o.clientId === user?.id || (o as any).userId === user?.id);
+            const q =
+              user?.role === "rep" || user?.role === "admin"
+                ? collection(db, "orders")
+                : query(collection(db, "orders"), where("clientId", "==", user?.id));
+            const snapshot = await getDocsWithTimeout(q, 2500);
+            fsOrders = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Order));
           } catch (fsErr) {
             console.warn("Firestore orders fallback err:", fsErr);
           }
         }
-      }
 
-      // If online fetch succeeded, save all orders to IndexedDB cache
-      if (loadedOrders.length > 0) {
-        setOrders(loadedOrders);
-        for (const ord of loadedOrders) {
-          saveOfflineOrder(ord, { forcePending: false }).catch(() => {});
+        // Merge API and Firestore orders, keeping the most recently updated version per ID
+        const mergedMap = new Map<string, Order>();
+        for (const o of apiOrders) {
+          if (o && o.id) mergedMap.set(o.id, o);
         }
-      } else {
-        // Fallback: Read directly from IndexedDB for complete offline mode!
-        try {
-          const offlineStored = await getOfflineOrders(user?.id, user?.role);
-          if (offlineStored.length > 0) {
-            setOrders(offlineStored);
-          }
-        } catch (idbErr) {
-          console.warn("IndexedDB offline orders fallback error:", idbErr);
-        }
-      }
-
-      // 2. Fetch stock reports (with full IndexedDB sync and fallback)
-      let dReports: StockReport[] = [];
-      try {
-        const reportsUrl = user?.role === "rep" ? "/api/stock-reports" : `/api/stock-reports?clientId=${user?.id}`;
-        const rReports = await fetch(reportsUrl);
-        const ctReports = rReports.headers.get("content-type") || "";
-        if (rReports.ok && ctReports.includes("application/json")) {
-          const fetchedReports = await rReports.json();
-          if (Array.isArray(fetchedReports)) {
-            dReports = fetchedReports;
-          }
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "stockReports"));
-          const fsReports = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as StockReport));
-          dReports = user?.role === "rep" ? fsReports : fsReports.filter(r => r.clientId === user?.id || (r as any).userId === user?.id);
-        }
-      } catch (err) {
-        if (isFirebaseConfigured && db) {
-          try {
-            const snapshot = await getDocs(collection(db, "stockReports"));
-            const fsReports = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as StockReport));
-            dReports = user?.role === "rep" ? fsReports : fsReports.filter(r => r.clientId === user?.id || (r as any).userId === user?.id);
-          } catch (fsErr) {
-            console.warn("Firestore reports fallback err:", fsErr);
-          }
-        }
-      }
-
-      if (dReports.length > 0) {
-        setStockReports(dReports);
-        saveOfflineStockReports(dReports, { forcePending: false }).catch(() => {});
-        if (user?.role !== "rep") {
-          const initialRem: Record<string, string> = {};
-          dReports.forEach((rep: StockReport) => {
-            initialRem[rep.productId] = String(rep.remainingQty);
-          });
-          setRemainingInputs((prev) => (Object.keys(prev).length === 0 ? initialRem : prev));
-        }
-      } else {
-        // Fallback: Read stock reports directly from IndexedDB
-        try {
-          const offlineReports = await getOfflineStockReports(user?.id, user?.role);
-          if (offlineReports.length > 0) {
-            setStockReports(offlineReports);
-            if (user?.role !== "rep") {
-              const initialRem: Record<string, string> = {};
-              offlineReports.forEach((rep: StockReport) => {
-                initialRem[rep.productId] = String(rep.remainingQty);
-              });
-              setRemainingInputs((prev) => (Object.keys(prev).length === 0 ? initialRem : prev));
+        for (const o of fsOrders) {
+          if (!o || !o.id) continue;
+          const existing = mergedMap.get(o.id);
+          if (!existing) {
+            mergedMap.set(o.id, o);
+          } else {
+            const existingTs = new Date(existing.updatedAt || existing.archivedAt || existing.createdAt || 0).getTime() || 0;
+            const fsTs = new Date(o.updatedAt || o.archivedAt || o.createdAt || 0).getTime() || 0;
+            if (fsTs >= existingTs) {
+              mergedMap.set(o.id, o);
             }
           }
-        } catch (idbErr) {
-          console.warn("IndexedDB offline stock reports fallback error:", idbErr);
         }
-      }
 
-      // 3. Fetch visits
-      try {
-        const visitsUrl = user?.role === "rep" ? "/api/visits" : `/api/visits?clientId=${user?.id}`;
-        const rVisits = await fetch(visitsUrl);
-        const ctVisits = rVisits.headers.get("content-type") || "";
-        if (rVisits.ok && ctVisits.includes("application/json")) {
-          const dVisits = await rVisits.json();
-          if (Array.isArray(dVisits)) setVisits(dVisits);
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "visits"));
-          const fsVisits = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Visit));
-          setVisits(fsVisits);
-        }
-      } catch (err) {
-        if (isFirebaseConfigured && db) {
+        const loadedOrders = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+
+        if (loadedOrders.length > 0) {
+          setOrders(loadedOrders);
           try {
-            const snapshot = await getDocs(collection(db, "visits"));
-            const fsVisits = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Visit));
+            localStorage.setItem("mandoubak_local_orders", JSON.stringify(loadedOrders));
+          } catch (e) {}
+          for (const ord of loadedOrders) {
+            saveOfflineOrder(ord, { forcePending: false }).catch(() => {});
+          }
+        } else {
+          try {
+            const offlineStored = await getOfflineOrders(user?.id, user?.role);
+            if (offlineStored.length > 0) {
+              setOrders(offlineStored);
+            }
+          } catch (idbErr) {
+            console.warn("IndexedDB offline orders fallback error:", idbErr);
+          }
+        }
+      };
+
+      const stockReportsTask = async () => {
+        let dReports: StockReport[] = [];
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const reportsUrl = user?.role === "rep" ? "/api/stock-reports" : `/api/stock-reports?clientId=${user?.id}`;
+          const rReports = await fetch(reportsUrl, {
+            signal: controller.signal,
+            silentNetworkLog: isBackground || (isFirebaseConfigured && Boolean(db)),
+          });
+          clearTimeout(timer);
+          const ctReports = rReports.headers.get("content-type") || "";
+          if (rReports.ok && ctReports.includes("application/json")) {
+            const fetchedReports = await rReports.json();
+            if (Array.isArray(fetchedReports)) {
+              dReports = fetchedReports;
+            }
+          } else if (isFirebaseConfigured && db) {
+            const isPriv = user?.role === "rep" || user?.role === "admin";
+            const reportsQ = isPriv
+              ? collection(db, "stockReports")
+              : query(collection(db, "stockReports"), where("clientId", "==", user?.id || ""));
+            const snapshot = await getDocsWithTimeout(reportsQ, 2500);
+            const fsReports = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as StockReport));
+            dReports = isPriv ? fsReports : fsReports.filter((r: any) => r.clientId === user?.id || (r as any).userId === user?.id);
+          }
+        } catch (err) {
+          if (isFirebaseConfigured && db) {
+            try {
+              const isPriv = user?.role === "rep" || user?.role === "admin";
+              const reportsQ = isPriv
+                ? collection(db, "stockReports")
+                : query(collection(db, "stockReports"), where("clientId", "==", user?.id || ""));
+              const snapshot = await getDocsWithTimeout(reportsQ, 2500);
+              const fsReports = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as StockReport));
+              dReports = isPriv ? fsReports : fsReports.filter((r: any) => r.clientId === user?.id || (r as any).userId === user?.id);
+            } catch (fsErr) {
+              console.warn("Firestore reports fallback err:", fsErr);
+            }
+          }
+        }
+
+        if (dReports.length > 0) {
+          setStockReports(dReports);
+          try {
+            localStorage.setItem("mandoubak_local_reports", JSON.stringify(dReports));
+          } catch (e) {}
+          saveOfflineStockReports(dReports, { forcePending: false }).catch(() => {});
+          if (user?.role !== "rep") {
+            const initialRem: Record<string, string> = {};
+            dReports.forEach((rep: StockReport) => {
+              initialRem[rep.productId] = String(rep.remainingQty);
+            });
+            setRemainingInputs((prev) => (Object.keys(prev).length === 0 ? initialRem : prev));
+          }
+        } else {
+          try {
+            const offlineReports = await getOfflineStockReports(user?.id, user?.role);
+            if (offlineReports.length > 0) {
+              setStockReports(offlineReports);
+              if (user?.role !== "rep") {
+                const initialRem: Record<string, string> = {};
+                offlineReports.forEach((rep: StockReport) => {
+                  initialRem[rep.productId] = String(rep.remainingQty);
+                });
+                setRemainingInputs((prev) => (Object.keys(prev).length === 0 ? initialRem : prev));
+              }
+            }
+          } catch (idbErr) {
+            console.warn("IndexedDB offline stock reports fallback error:", idbErr);
+          }
+        }
+      };
+
+      const visitsTask = async () => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const visitsUrl = user?.role === "rep" ? "/api/visits" : `/api/visits?clientId=${user?.id}`;
+          const rVisits = await fetch(visitsUrl, {
+            signal: controller.signal,
+            silentNetworkLog: isBackground || (isFirebaseConfigured && Boolean(db)),
+          });
+          clearTimeout(timer);
+          const ctVisits = rVisits.headers.get("content-type") || "";
+          if (rVisits.ok && ctVisits.includes("application/json")) {
+            const dVisits = await rVisits.json();
+            if (Array.isArray(dVisits)) setVisits(dVisits);
+          } else if (isFirebaseConfigured && db) {
+            const isPriv = user?.role === "rep" || user?.role === "admin";
+            const visitsQ = isPriv
+              ? collection(db, "visits")
+              : query(collection(db, "visits"), where("clientId", "==", user?.id || ""));
+            const snapshot = await getDocsWithTimeout(visitsQ, 2500);
+            const fsVisits = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Visit));
             setVisits(fsVisits);
-          } catch (fsErr) {
-            console.warn("Firestore visits fallback err:", fsErr);
+          }
+        } catch (err) {
+          if (isFirebaseConfigured && db) {
+            try {
+              const isPriv = user?.role === "rep" || user?.role === "admin";
+              const visitsQ = isPriv
+                ? collection(db, "visits")
+                : query(collection(db, "visits"), where("clientId", "==", user?.id || ""));
+              const snapshot = await getDocsWithTimeout(visitsQ, 2500);
+              const fsVisits = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Visit));
+              setVisits(fsVisits);
+            } catch (fsErr) {
+              console.warn("Firestore visits fallback err:", fsErr);
+            }
           }
         }
-      }
+      };
 
-      // 4. Fetch notifications
-      try {
-        const notifsUrl = user?.role === "rep" ? "/api/notifications" : `/api/notifications?clientId=${user?.id}`;
-        const rNotifs = await fetch(notifsUrl);
-        const ctNotifs = rNotifs.headers.get("content-type") || "";
-        if (rNotifs.ok && ctNotifs.includes("application/json")) {
-          const dNotifs: Notification[] = await rNotifs.json();
-          if (Array.isArray(dNotifs)) {
-            setNotifications(dNotifs);
-          }
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "notifications"));
-          const fsNotifs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
-          setNotifications(fsNotifs);
-        }
-      } catch (err) {
-        if (isFirebaseConfigured && db) {
-          try {
-            const snapshot = await getDocs(collection(db, "notifications"));
-            const fsNotifs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
-            setNotifications(fsNotifs);
-          } catch (fsErr) {
-            console.warn("Firestore notifications fallback err:", fsErr);
-          }
-        }
-      }
+      const notificationsTask = async () => {
+        await fetchNotificationsWithFallback({ silent: isBackground || (isFirebaseConfigured && Boolean(db)) });
+      };
 
-      // 5. Fetch registered users for representative
-      if (user?.role === "rep") {
-        fetchAllRegisteredUsers();
-      }
-
-      // 6. Fetch agreements
-      try {
-        const agreementsUrl = user?.role === "rep" ? "/api/agreements" : `/api/agreements?clientId=${user?.id}`;
-        const rAgreements = await fetch(agreementsUrl);
-        const ctAgreements = rAgreements.headers.get("content-type") || "";
-        if (rAgreements.ok && ctAgreements.includes("application/json")) {
-          const dAgreements: Agreement[] = await rAgreements.json();
-          if (Array.isArray(dAgreements)) {
-            setAgreements(dAgreements);
-          }
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "agreements"));
-          const fsAgreements = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Agreement));
-          const filtered = user?.role === "rep"
-            ? fsAgreements
-            : fsAgreements.filter(a => a.clientId === user?.id || a.clientPhone === user?.phone);
-          setAgreements(filtered);
-        }
-      } catch (err) {
-        if (isFirebaseConfigured && db) {
-          try {
-            const snapshot = await getDocs(collection(db, "agreements"));
-            const fsAgreements = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Agreement));
-            const filtered = user?.role === "rep"
+      const agreementsTask = async () => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const agreementsUrl = user?.role === "rep" ? "/api/agreements" : `/api/agreements?clientId=${user?.id}`;
+          const rAgreements = await fetch(agreementsUrl, {
+            signal: controller.signal,
+            silentNetworkLog: isBackground || (isFirebaseConfigured && Boolean(db)),
+          });
+          clearTimeout(timer);
+          const ctAgreements = rAgreements.headers.get("content-type") || "";
+          if (rAgreements.ok && ctAgreements.includes("application/json")) {
+            const dAgreements: Agreement[] = await rAgreements.json();
+            if (Array.isArray(dAgreements)) {
+              setAgreements(dAgreements);
+            }
+          } else if (isFirebaseConfigured && db) {
+            const isPriv = user?.role === "rep" || user?.role === "admin";
+            const agreementsQ = isPriv
+              ? collection(db, "agreements")
+              : query(collection(db, "agreements"), where("clientId", "==", user?.id || ""));
+            const snapshot = await getDocsWithTimeout(agreementsQ, 2500);
+            const fsAgreements = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Agreement));
+            const filtered = isPriv
               ? fsAgreements
-              : fsAgreements.filter(a => a.clientId === user?.id || a.clientPhone === user?.phone);
+              : fsAgreements.filter((a: any) => a.clientId === user?.id || a.clientPhone === user?.phone);
             setAgreements(filtered);
-          } catch (fsErr) {
-            console.warn("Firestore agreements fallback err:", fsErr);
+          }
+        } catch (err) {
+          if (isFirebaseConfigured && db) {
+            try {
+              const isPriv = user?.role === "rep" || user?.role === "admin";
+              const agreementsQ = isPriv
+                ? collection(db, "agreements")
+                : query(collection(db, "agreements"), where("clientId", "==", user?.id || ""));
+              const snapshot = await getDocsWithTimeout(agreementsQ, 2500);
+              const fsAgreements = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Agreement));
+              const filtered = isPriv
+                ? fsAgreements
+                : fsAgreements.filter((a: any) => a.clientId === user?.id || a.clientPhone === user?.phone);
+              setAgreements(filtered);
+            } catch (fsErr) {
+              console.warn("Firestore agreements fallback err:", fsErr);
+            }
           }
         }
-      }
+      };
 
-      // 7. Fetch complaints and suggestions
-      try {
-        const complaintsUrl = user?.role === "rep" ? "/api/complaints" : `/api/complaints?clientId=${user?.id}`;
-        const rComplaints = await fetch(complaintsUrl);
-        const ctComplaints = rComplaints.headers.get("content-type") || "";
-        if (rComplaints.ok && ctComplaints.includes("application/json")) {
-          const dComplaints: Complaint[] = await rComplaints.json();
-          if (Array.isArray(dComplaints)) {
-            setComplaints(dComplaints);
+      const complaintsTask = async () => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          const complaintsUrl = user?.role === "rep" ? "/api/complaints" : `/api/complaints?clientId=${user?.id}`;
+          const rComplaints = await fetch(complaintsUrl, {
+            signal: controller.signal,
+            silentNetworkLog: isBackground || (isFirebaseConfigured && Boolean(db)),
+          });
+          clearTimeout(timer);
+          const ctComplaints = rComplaints.headers.get("content-type") || "";
+          if (rComplaints.ok && ctComplaints.includes("application/json")) {
+            const dComplaints: Complaint[] = await rComplaints.json();
+            if (Array.isArray(dComplaints)) {
+              setComplaints(dComplaints);
+            }
+          } else if (isFirebaseConfigured && db) {
+            const q = user?.role === "rep"
+              ? collection(db, "complaints")
+              : query(collection(db, "complaints"), where("userId", "==", user?.id));
+            const snapshot = await getDocsWithTimeout(q, 2500);
+            const fsComplaints = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Complaint));
+            setComplaints(fsComplaints);
           }
-        } else if (isFirebaseConfigured && db) {
-          const snapshot = await getDocs(collection(db, "complaints"));
-          const fsComplaints = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Complaint));
-          const filtered = user?.role === "rep"
-            ? fsComplaints
-            : fsComplaints.filter(c => c.clientId === user?.id || c.clientPhone === user?.phone);
-          setComplaints(filtered);
-        }
-      } catch (err) {
-        if (isFirebaseConfigured && db) {
-          try {
-            const snapshot = await getDocs(collection(db, "complaints"));
-            const fsComplaints = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Complaint));
-            const filtered = user?.role === "rep"
-              ? fsComplaints
-              : fsComplaints.filter(c => c.clientId === user?.id || c.clientPhone === user?.phone);
-            setComplaints(filtered);
-          } catch (fsErr) {
-            console.warn("Firestore complaints fallback err:", fsErr);
+        } catch (err) {
+          if (isFirebaseConfigured && db) {
+            try {
+              const q = user?.role === "rep"
+                ? collection(db, "complaints")
+                : query(collection(db, "complaints"), where("userId", "==", user?.id));
+              const snapshot = await getDocsWithTimeout(q, 2500);
+              const fsComplaints = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Complaint));
+              setComplaints(fsComplaints);
+            } catch (fsErr) {
+              console.warn("Firestore complaints fallback err:", fsErr);
+            }
           }
         }
-      }
+      };
+
+      const usersTask =
+        user?.role === "rep" || user?.role === "admin"
+          ? fetchAllRegisteredUsers({ silent: isBackground })
+          : Promise.resolve();
+
+      // Execute sync tasks in two staggered batches to prevent bursting upstream API rate limits
+      await Promise.allSettled([
+        ordersTask(),
+        stockReportsTask(),
+        notificationsTask(),
+        usersTask
+      ]);
+      await Promise.allSettled([
+        visitsTask(),
+        agreementsTask(),
+        complaintsTask()
+      ]);
+
       setLastSyncTime(new Date());
       if (showToast || isBackground) {
         triggerSyncToast(
@@ -1606,6 +2370,15 @@ export default function App() {
         setLoading(false);
       }
     }
+    };
+
+    const task = runUserDataSync().finally(() => {
+      if (userDataFetchInFlightRef.current === task) {
+        userDataFetchInFlightRef.current = null;
+      }
+    });
+    userDataFetchInFlightRef.current = task;
+    return task;
   };
 
   // --- HANDLERS FOR NEW AI VISITS & NOTIFICATIONS SYSTEMS ---
@@ -1654,8 +2427,9 @@ export default function App() {
     }, 150);
   };
 
-  const handleConfirmQuickRestock = async (report: StockReport) => {
-    if (!quickRestockQty || Number(quickRestockQty) <= 0) {
+  const handleConfirmQuickRestock = async (report: StockReport, requestedQty: number) => {
+    const qty = Number(requestedQty);
+    if (!Number.isFinite(qty) || qty <= 0) {
       showError("يرجى إدخال كمية صحيحة أكبر من الصفر");
       return;
     }
@@ -1663,32 +2437,54 @@ export default function App() {
     setLoading(true);
     try {
       const prodPrice = products.find(p => p.id === report.productId)?.price || "غير محدد";
-      const res = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          clientId: report.clientId,
-          clientName: report.clientName,
-          entityName: report.entityName,
-          items: [
-            {
-              productId: report.productId,
-              productName: report.productName,
-              quantity: Number(quickRestockQty),
-              price: prodPrice
-            }
-          ]
-        })
-      });
+      const timestamp = new Date().toISOString();
+      const orderPayload: Order & { userId?: string } = {
+        id: `ord_${Date.now()}`,
+        clientId: report.clientId,
+        userId: auth?.currentUser?.uid || report.clientId,
+        clientName: report.clientName || "عميل غير معروف",
+        entityName: report.entityName || "منشأة غير معروفة",
+        items: [
+          {
+            productId: report.productId,
+            productName: report.productName,
+            quantity: qty,
+            price: prodPrice
+          }
+        ],
+        status: "pending",
+        createdAt: timestamp,
+        syncStatus: isDeviceOnline() ? "synced" : "pending_sync",
+      };
 
-      if (res.ok) {
-        showSuccess(`تم إرسال طلبية إعادة تغذية عاجلة لـ ${report.entityName} بنجاح!`);
-        setQuickRestockItem(null);
-        setQuickRestockQty("");
-        fetchUserSpecificData();
-      } else {
-        showError("فشل إنشاء طلبية التوريد الفورية");
+      let savedOrder: Order = orderPayload;
+      let apiSucceeded = false;
+
+      try {
+        const res = await fetch("/api/orders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(orderPayload)
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.order) savedOrder = data.order;
+          apiSucceeded = true;
+        }
+      } catch (apiErr) {
+        console.warn("Quick restock API error, falling back to Firestore/IndexedDB:", apiErr);
       }
+
+      // Persist locally + sync to Firestore
+      setOrders((prev) => [savedOrder, ...prev.filter((o) => o.id !== savedOrder.id)]);
+      await syncToFirebase("orders", "set", savedOrder.id, savedOrder);
+
+      if (apiSucceeded || isDeviceOnline()) {
+        showSuccess(`تم إرسال طلبية إعادة تغذية عاجلة لـ ${report.entityName} بنجاح!`);
+      } else {
+        showSuccess(`تم حفظ طلبية التوريد العاجلة محلياً وستُرسل تلقائياً فور توفر الاتصال!`);
+      }
+      fetchUserSpecificData(true);
     } catch (e) {
       showError("حدث خطأ أثناء إرسال طلبية التوريد");
     } finally {
@@ -1806,7 +2602,18 @@ export default function App() {
         }),
       });
       if (res.ok) {
-        showSuccess("تم إرسال ونشر الإشعار بنجاح!");
+        const data = await res.json().catch(() => null);
+        if (data?.notification?.id) {
+          await syncToFirebase("notifications", "set", data.notification.id, data.notification).catch((err) =>
+            console.warn("Firestore notification sync notice:", err)
+          );
+        }
+        const fcmSuccessCount = data?.fcmDelivery?.successCount || 0;
+        showSuccess(
+          fcmSuccessCount > 0
+            ? `تم إرسال ونشر الإشعار بنجاح + بث سحابي FCM لـ ${fcmSuccessCount} جهاز!`
+            : "تم إرسال ونشر الإشعار بنجاح!"
+        );
         nativeSendNotification({
           title: newNotifForm.title,
           body: newNotifForm.message,
@@ -1867,26 +2674,37 @@ export default function App() {
     }
   };
 
-  const handleDeleteNotification = (id: string) => {
+  const handleArchiveNotification = (id: string) => {
     askConfirmation({
-      title: "حذف الإشعار",
-      message: "هل أنت متأكد من رغبتك في حذف هذا الإشعار بشكل نهائي؟",
-      confirmLabel: "حذف الإشعار",
-      isDestructive: true,
+      title: "أرشفة الإشعار",
+      message: "هل أنت متأكد من رغبتك في نقل هذا الإشعار إلى الأرشيف؟",
+      confirmLabel: "نقل للأرشيف",
+      isDestructive: false,
       onConfirm: async () => {
         setLoading(true);
         try {
-          const res = await fetch(`/api/notifications/${id}`, {
-            method: "DELETE",
+          const targetNotif = notifications.find((n) => n.id === id);
+          const now = new Date().toISOString();
+          setNotifications((prev) => prev.filter((n) => n.id !== id));
+          if (targetNotif) {
+            await syncToFirebase("notifications", "set", id, {
+              ...targetNotif,
+              isArchived: true,
+              archivedAt: now,
+            });
+          }
+          const res = await fetch(`/api/notifications/${id}/archive`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ isArchived: true }),
           });
-          if (res.ok) {
-            showSuccess("تم حذف الإشعار بنجاح");
-            fetchUserSpecificData();
+          if (res.ok || targetNotif) {
+            showSuccess("تم نقل الإشعار إلى الأرشيف بنجاح");
           } else {
-            showError("فشل حذف الإشعار");
+            showError("فشل أرشفة الإشعار");
           }
         } catch (e) {
-          showError("حدث خطأ أثناء محاولة حذف الإشعار");
+          showError("حدث خطأ أثناء أرشفة الإشعار");
         } finally {
           setLoading(false);
         }
@@ -2034,8 +2852,9 @@ export default function App() {
       // Firestore Fallback
       if (isFirebaseConfigured && db) {
         const id = complaintId || `cmp-${Date.now()}`;
-        const newCmpDoc: Complaint = {
+        const newCmpDoc: Complaint & { userId?: string } = {
           id,
+          userId: auth?.currentUser?.uid || complaintData.clientId || user?.id || "",
           clientId: complaintData.clientId || user?.id || "",
           clientName: complaintData.clientName || user?.name || "",
           entityName: complaintData.entityName || user?.entityName || "",
@@ -2100,42 +2919,89 @@ export default function App() {
 
   // Fetch app settings (access control rules and global profile avatar)
   const fetchAppSettings = async () => {
-    try {
-      const res = await fetch("/api/settings");
-      if (res.ok) {
-        const data = await res.json();
-        setAppSettings(data);
-        if (data && data.drProfileAvatar) {
-          setDrProfileAvatar(data.drProfileAvatar);
-          try {
-            localStorage.setItem("mandoubak_dr_avatar", data.drProfileAvatar);
-          } catch (e) {}
-        }
-      }
-    } catch (err) {
-      console.warn("Could not fetch app settings from backend, using local defaults:", err);
+    if (settingsFetchInFlightRef.current) {
+      return settingsFetchInFlightRef.current;
     }
+    const nowMs = Date.now();
+    if (nowMs - lastSettingsFetchAtRef.current < 15000) {
+      return;
+    }
+    lastSettingsFetchAtRef.current = nowMs;
 
-    if (isFirebaseConfigured && db) {
+    const runSettingsFetch = async () => {
       try {
-        const cfgDoc = await getDoc(doc(db, "settings", "app_config"));
-        if (cfgDoc.exists()) {
-          const cfgData = cfgDoc.data() as AppSettings;
-          if (cfgData && cfgData.drProfileAvatar) {
-            setDrProfileAvatar(cfgData.drProfileAvatar);
+        const res = await fetch("/api/settings", { silentNetworkLog: true });
+        if (res.ok) {
+          const data = await res.json();
+          setAppSettings(data);
+          if (data && data.drProfileAvatar && data.drProfileAvatar !== "/app-logo.png" && data.drProfileAvatar !== "/app-logo.jpg") {
+            setDrProfileAvatar(data.drProfileAvatar);
             try {
-              localStorage.setItem("mandoubak_dr_avatar", cfgData.drProfileAvatar);
+              localStorage.setItem("mandoubak_dr_avatar", data.drProfileAvatar);
             } catch (e) {}
           }
         }
       } catch (err) {
-        console.warn("Firestore settings check skipped:", err);
+        console.warn("Could not fetch app settings from backend, using local defaults:", err);
       }
-    }
+
+      if (isFirebaseConfigured && db) {
+        try {
+          const docPromise = getDoc(doc(db, "settings", "app_config"));
+          const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 2000));
+          const cfgDoc = (await Promise.race([docPromise, timeoutPromise])) as any;
+          if (cfgDoc && cfgDoc.exists && cfgDoc.exists()) {
+            const cfgData = cfgDoc.data() as AppSettings;
+            if (cfgData && typeof cfgData.requireApprovalForNewClients === "boolean") {
+              setAppSettings((prev) => ({
+                ...prev,
+                requireApprovalForNewClients: cfgData.requireApprovalForNewClients,
+                requireApprovalForNewAccounts:
+                  typeof cfgData.requireApprovalForNewAccounts === "boolean"
+                    ? cfgData.requireApprovalForNewAccounts
+                    : cfgData.requireApprovalForNewClients,
+                singlePhonePerDevice:
+                  typeof cfgData.singlePhonePerDevice === "boolean"
+                    ? cfgData.singlePhonePerDevice
+                    : prev.singlePhonePerDevice,
+                autoApproveKnownNumbers:
+                  typeof cfgData.autoApproveKnownNumbers === "boolean"
+                    ? cfgData.autoApproveKnownNumbers
+                    : prev.autoApproveKnownNumbers,
+                enableVisitTracking:
+                  typeof cfgData.enableVisitTracking === "boolean"
+                    ? cfgData.enableVisitTracking
+                    : prev.enableVisitTracking,
+              }));
+            }
+            if (cfgData && cfgData.drProfileAvatar && cfgData.drProfileAvatar !== "/app-logo.png" && cfgData.drProfileAvatar !== "/app-logo.jpg") {
+              setDrProfileAvatar(cfgData.drProfileAvatar);
+              try {
+                localStorage.setItem("mandoubak_dr_avatar", cfgData.drProfileAvatar);
+              } catch (e) {}
+            }
+          }
+        } catch (err) {
+          console.warn("Firestore settings check skipped:", err);
+        }
+      }
+    };
+
+    const task = runSettingsFetch().finally(() => {
+      if (settingsFetchInFlightRef.current === task) {
+        settingsFetchInFlightRef.current = null;
+      }
+    });
+    settingsFetchInFlightRef.current = task;
+    return task;
   };
 
   const handleUpdateAppSetting = async (key: keyof AppSettings, value: boolean) => {
-    const updated = { ...appSettings, [key]: value };
+    const updated = {
+      ...appSettings,
+      [key]: value,
+      ...(key === "requireApprovalForNewClients" ? { requireApprovalForNewAccounts: value } : {}),
+    };
     setAppSettings(updated);
     try {
       await fetch("/api/settings", {
@@ -2143,62 +3009,247 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updated),
       });
+      await syncToFirebase("settings", "set", "app_config", updated);
       showSuccess("تم حفظ إعدادات الأمان والتأكيد بنجاح 🛡️");
     } catch (e) {
       console.warn("Error updating settings on backend:", e);
-      showSuccess("تم حفظ الإعدادات محلياً");
+      await syncToFirebase("settings", "set", "app_config", updated).catch(() => {});
+      showSuccess("تم حفظ الإعدادات بنجاح");
     }
   };
 
-  // Fetch registered users (for Representative view)
-  const fetchAllRegisteredUsers = async () => {
-    try {
-      let usersList: User[] = [];
-      let networkSuccess = false;
+  const DELETED_CLIENTS_STORAGE_KEY = "mandoubak_deleted_client_ids";
 
-      try {
-        const r = await fetch("/api/users");
-        const ct = r.headers.get("content-type") || "";
-        if (r.ok && ct.includes("application/json")) {
-          const data = await r.json();
-          if (Array.isArray(data)) {
-            usersList = data;
-            networkSuccess = true;
-          }
+  const getDeletedClientKeys = (): Set<string> => {
+    try {
+      const raw = localStorage.getItem(DELETED_CLIENTS_STORAGE_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          return new Set(arr.filter((v) => typeof v === "string" && v.trim()));
         }
-      } catch (err) {
-        console.warn("Backend /api/users unreachable, trying Firestore:", err);
+      }
+    } catch {}
+    return new Set();
+  };
+
+  const markClientsDeleted = (keys: Array<string | undefined | null>) => {
+    const cleanKeys = keys.map((k) => (typeof k === "string" ? k.trim() : "")).filter(Boolean);
+    if (cleanKeys.length === 0) return;
+    try {
+      const set = getDeletedClientKeys();
+      cleanKeys.forEach((k) => set.add(k));
+      localStorage.setItem(DELETED_CLIENTS_STORAGE_KEY, JSON.stringify(Array.from(set)));
+    } catch {}
+  };
+
+  const unmarkClientsDeleted = (keys: Array<string | undefined | null>) => {
+    const cleanKeys = new Set(keys.map((k) => (typeof k === "string" ? k.trim() : "")).filter(Boolean));
+    if (cleanKeys.size === 0) return;
+    try {
+      const set = getDeletedClientKeys();
+      let changed = false;
+      cleanKeys.forEach((k) => {
+        if (set.delete(k)) changed = true;
+      });
+      if (changed) {
+        localStorage.setItem(DELETED_CLIENTS_STORAGE_KEY, JSON.stringify(Array.from(set)));
+      }
+    } catch {}
+  };
+
+  const usersFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const notifsFetchInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  // Deduplicated, timeout-bounded notifications fetcher with Firestore fallback
+  const fetchNotificationsWithFallback = async (options?: { silent?: boolean }): Promise<boolean> => {
+    if (notifsFetchInFlightRef.current) {
+      return notifsFetchInFlightRef.current;
+    }
+
+    const filterVisibleNotifs = (list: Notification[]) =>
+      list.filter((n: Notification) => {
+        if (n.isArchived) return false;
+        if (user?.role === "rep" || user?.role === "admin") return true;
+        if (n.type === "broadcast") return true;
+        if (user?.permissions?.canReceiveTargetedNotifications === false) return false;
+        return n.targetClientId === user?.id;
+      });
+
+    const runNotifsFetch = async (): Promise<boolean> => {
+      let backendOk = false;
+      const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+
+      if (isOnline) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new DOMException("Request timed out", "AbortError")), 8000);
+        try {
+          const notifsUrl =
+            user?.role === "rep" || user?.role === "admin"
+              ? "/api/notifications"
+              : `/api/notifications?clientId=${encodeURIComponent(user?.id || "")}`;
+          const rNotifs = await fetch(notifsUrl, {
+            signal: controller.signal,
+            silentNetworkLog: options?.silent,
+          });
+          const ctNotifs = rNotifs.headers.get("content-type") || "";
+          if (rNotifs.ok && ctNotifs.includes("application/json")) {
+            const dNotifs: Notification[] = await rNotifs.json();
+            if (Array.isArray(dNotifs)) {
+              setNotifications(filterVisibleNotifs(dNotifs));
+              backendOk = true;
+            }
+          }
+        } catch (err) {
+          if (!options?.silent) {
+            console.warn("Backend /api/notifications unreachable, trying Firestore:", err);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
+      if (!backendOk && isFirebaseConfigured && db) {
+        try {
+          const isPriv = user?.role === "rep" || user?.role === "admin";
+          let fsNotifs: Notification[] = [];
+          if (isPriv) {
+            const snapshot = await getDocsWithTimeout(collection(db, "notifications"), 3000);
+            fsNotifs = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as Notification));
+          } else {
+            const targetUid = auth?.currentUser?.uid || user?.id || "";
+            const [broadcastSnap, targetSnap] = await Promise.all([
+              getDocsWithTimeout(query(collection(db, "notifications"), where("type", "==", "broadcast")), 3000),
+              targetUid
+                ? getDocsWithTimeout(query(collection(db, "notifications"), where("targetClientId", "==", targetUid)), 3000)
+                : Promise.resolve({ docs: [] }),
+            ]);
+            const byId = new Map<string, Notification>();
+            [...broadcastSnap.docs, ...targetSnap.docs].forEach((d: any) => {
+              byId.set(d.id, { id: d.id, ...d.data() } as Notification);
+            });
+            fsNotifs = Array.from(byId.values());
+          }
+          setNotifications(filterVisibleNotifs(fsNotifs));
+        } catch (fsErr) {
+          if (!options?.silent) {
+            console.warn("Firestore notifications fallback err:", fsErr);
+          }
+        }
+      }
+
+      return backendOk;
+    };
+
+    const promise = runNotifsFetch().finally(() => {
+      if (notifsFetchInFlightRef.current === promise) {
+        notifsFetchInFlightRef.current = null;
+      }
+    });
+    notifsFetchInFlightRef.current = promise;
+    return promise;
+  };
+
+  // Fetch registered users (strictly for Representative / Admin view)
+  const fetchAllRegisteredUsers = async (options?: { silent?: boolean; forcePrivileged?: boolean }) => {
+    const isPrivilegedCaller = Boolean(options?.forcePrivileged) || user?.role === "rep" || user?.role === "admin";
+    if (!isPrivilegedCaller) {
+      return;
+    }
+    if (usersFetchInFlightRef.current) {
+      return usersFetchInFlightRef.current;
+    }
+
+    const runFetch = async () => {
+    try {
+      let usersList: User[] = [];
+      let backendFetched = false;
+      const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+
+      // 1. Fetch from backend API when online
+      if (isOnline) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new DOMException("Request timed out", "AbortError")), 8000);
+        try {
+          const r = await fetch("/api/users", {
+            signal: controller.signal,
+            silentNetworkLog: options?.silent,
+          });
+          const ct = r.headers.get("content-type") || "";
+          if (r.ok && ct.includes("application/json")) {
+            const data = await r.json();
+            if (Array.isArray(data)) {
+              usersList = data;
+              backendFetched = true;
+            }
+          }
+        } catch (err) {
+          if (!options?.silent) {
+            console.warn("Backend /api/users unreachable, trying Firestore:", err);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // 2. Fetch from Firestore (merge by ID and keep Firestore state authoritative for synced accounts)
       if (isFirebaseConfigured && db) {
         try {
-          const snapshot = await getDocs(collection(db, "users"));
-          const fsUsers = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as User));
+          const snapshot = await getDocsWithTimeout(collection(db, "users"), 5000);
+          setFirestoreUsersDenied(false);
+          const fsUsers = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() } as User));
           if (fsUsers.length > 0) {
-            // Merge Firestore users with server users
-            const existingIds = new Set(usersList.map(u => u.id));
-            fsUsers.forEach(u => {
-              if (!existingIds.has(u.id)) {
-                usersList.push(u);
+            const mergedById = new Map<string, User>();
+            const phoneDigitsToId = new Map<string, string>();
+            usersList.forEach((u) => {
+              if (!u?.id) return;
+              mergedById.set(u.id, u);
+              const digits = cleanArabicPhone(u.phone || "");
+              if (digits.length >= 6) {
+                phoneDigitsToId.set(digits, u.id);
               }
             });
+            fsUsers.forEach((u: any) => {
+              if (!u || !u.id) return;
+              if (mergedById.has(u.id)) {
+                mergedById.set(u.id, { ...mergedById.get(u.id)!, ...u });
+                return;
+              }
+              const digits = cleanArabicPhone(u.phone || "");
+              const matchingPhoneId = digits.length >= 6 ? phoneDigitsToId.get(digits) : undefined;
+              if (matchingPhoneId && mergedById.has(matchingPhoneId)) {
+                const prev = mergedById.get(matchingPhoneId)!;
+                mergedById.delete(matchingPhoneId);
+                mergedById.set(u.id, { ...prev, ...u });
+                phoneDigitsToId.set(digits, u.id);
+              } else {
+                mergedById.set(u.id, u);
+                if (digits.length >= 6) {
+                  phoneDigitsToId.set(digits, u.id);
+                }
+              }
+            });
+            usersList = Array.from(mergedById.values());
           }
-          networkSuccess = true;
-        } catch (fsErr) {
+        } catch (fsErr: any) {
+          if (fsErr?.code === "permission-denied" || String(fsErr?.message || "").toLowerCase().includes("permission")) {
+            setFirestoreUsersDenied(true);
+          }
           console.warn("Firestore users fetch:", fsErr);
         }
       }
 
-      // Only merge local cache if network completely failed
-      if (!networkSuccess) {
+      // 3. Only fall back to localStorage cache when backend was unreachable
+      if (!backendFetched) {
         try {
           const localSaved = localStorage.getItem("mandoubak_local_clients");
           if (localSaved) {
             const parsed = JSON.parse(localSaved);
-            if (Array.isArray(parsed)) {
-              const existingIds = new Set(usersList.map(u => u.id));
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const existingIds = new Set(usersList.map((u) => u.id));
+              const existingPhones = new Set(usersList.map((u) => u.phone).filter(Boolean));
               parsed.forEach((u: User) => {
-                if (u && u.id && !existingIds.has(u.id)) {
+                if (u && u.id && !existingIds.has(u.id) && (!u.phone || !existingPhones.has(u.phone))) {
                   usersList.push(u);
                 }
               });
@@ -2207,15 +3258,34 @@ export default function App() {
         } catch (e) {}
       }
 
+      // 4. Filter out legacy placeholder IDs and explicitly deleted clients (keeps deleted clients deleted even if Firestore rules denied doc deletion)
       const defaultClientIds = new Set(["c_1", "c_2", "c_3", "c_4", "c_5"]);
-      usersList = usersList.filter(u => !defaultClientIds.has(u.id));
+      const deletedKeys = getDeletedClientKeys();
+      usersList = usersList.filter((u) => {
+        if (!u || defaultClientIds.has(u.id)) return false;
+        if (u.role !== "rep" && u.id !== "u_rep") {
+          if (deletedKeys.has(u.id) || (u.phone && deletedKeys.has(u.phone))) {
+            return false;
+          }
+        }
+        return true;
+      });
+
       setRegisteredUsers(usersList);
+
       try {
         localStorage.setItem("mandoubak_local_clients", JSON.stringify(usersList));
       } catch (e) {}
     } catch (e) {
       console.error("Error fetching registered users", e);
     }
+    };
+
+    const task = runFetch().finally(() => {
+      usersFetchInFlightRef.current = null;
+    });
+    usersFetchInFlightRef.current = task;
+    return task;
   };
 
   // User Confirmation / Approval Actions (Admin)
@@ -2256,6 +3326,14 @@ export default function App() {
 
   const handleManualSync = async () => {
     if (!isDeviceOnline()) {
+      addSyncLog({
+        status: "failed",
+        syncedCount: 0,
+        failedCount: 1,
+        message: "فشلت المزامنة - وضع غير متصل",
+        details: "لا يمكن إتمام المزامنة مع السحابة بدون اتصال نشط بالإنترنت",
+        type: "manual",
+      });
       showError("لا يمكن المزامنة حالياً، أنت غير متصل بالإنترنت.");
       return;
     }
@@ -2265,11 +3343,37 @@ export default function App() {
       const res = await syncPendingWithFirebase(db, (msg) => {
           console.log("Sync status:", msg);
       });
+      addSyncLog({
+        status: res.success ? "success" : "failed",
+        syncedCount: res.syncedCount,
+        failedCount: res.failedCount,
+        message: res.success 
+          ? (res.syncedCount > 0 ? `مزامنة يدوية ناجحة (${res.syncedCount} عنصر)` : "مزامنة سحابية يدوية ناجحة")
+          : "فشلت المزامنة اليدوية جزئياً",
+        details: res.errors && res.errors.length > 0 
+          ? res.errors[0] 
+          : `تم تحديث البيانات مع السحابة بنجاح (عناصر مرفوعة: ${res.syncedCount})`,
+        type: "manual",
+      });
       showSuccess(`تمت المزامنة اليدوية بنجاح (${res.syncedCount} عنصر تم رفعه) ☁️✓`);
       setPendingSyncCount(0);
-      fetchUserSpecificData(true);
-      fetchAllRegisteredUsers();
-    } catch (err) {
+      
+      // Full pull refresh
+      await Promise.all([
+        fetchProducts(),
+        fetchUserSpecificData(false, true),
+        user?.role === "rep" || user?.role === "admin" ? fetchAllRegisteredUsers() : Promise.resolve(),
+        fetchAppSettings()
+      ]);
+    } catch (err: any) {
+      addSyncLog({
+        status: "failed",
+        syncedCount: 0,
+        failedCount: 1,
+        message: "فشلت المزامنة اليدوية مع السحابة",
+        details: err?.message || "حدث خطأ غير متوقع أثناء الاتصال بالخادم السحابي",
+        type: "manual",
+      });
       showError("حدث خطأ أثناء المزامنة اليدوية");
     } finally {
       setIsSyncing(false);
@@ -2313,6 +3417,72 @@ export default function App() {
     });
   };
 
+  const handleUpdateUserPermissions = async (
+    targetUserId: string,
+    permissions: UserPermissions
+  ): Promise<boolean> => {
+    try {
+      let apiSucceeded = false;
+      try {
+        const res = await fetch(`/api/users/${encodeURIComponent(targetUserId)}/permissions`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ permissions }),
+        });
+        if (res.ok) apiSucceeded = true;
+      } catch (err) {
+        console.warn("API permissions update notice:", err);
+      }
+
+      if (isFirebaseConfigured && db && targetUserId) {
+        try {
+          const targetUserObj = registeredUsers.find((u) => u.id === targetUserId);
+          await setDoc(
+            doc(db, "users", targetUserId),
+            {
+              id: targetUserId,
+              name: targetUserObj?.name || targetUserObj?.entityName || "عميل",
+              role: targetUserObj?.role || "pharmacy",
+              permissions,
+            },
+            { merge: true }
+          );
+        } catch (fsErr) {
+          handleFirestoreError(fsErr, OperationType.WRITE, `users/${targetUserId}`);
+        }
+      }
+
+      setRegisteredUsers((prev) => {
+        const next = prev.map((u) => (u.id === targetUserId ? { ...u, permissions } : u));
+        try {
+          localStorage.setItem("mandoubak_local_clients", JSON.stringify(next));
+        } catch (e) {}
+        return next;
+      });
+
+      if (user?.id === targetUserId) {
+        setUser((prev) => {
+          if (!prev) return prev;
+          const updated = { ...prev, permissions };
+          try {
+            localStorage.setItem("mandoubak_user", JSON.stringify(updated));
+          } catch (e) {}
+          return updated;
+        });
+      }
+
+      if (apiSucceeded || isFirebaseConfigured) {
+        showSuccess("تم تحديث أذونات العميل وحفظها بنجاح ✓");
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.error("Failed updating user permissions:", err);
+      showError("تعذر حفظ أذونات المستخدم، يرجى المحاولة مرة أخرى.");
+      return false;
+    }
+  };
+
   const handleSendClientWelcomeWhatsApp = (targetUser: { name: string; entityName?: string; phone?: string; confirmationCode?: string }) => {
     if (!targetUser.phone) {
       showError("لا يوجد رقم هاتف لهذا العميل");
@@ -2335,21 +3505,38 @@ export default function App() {
 
     setIsVerifyingCode(true);
     try {
-      const cleanPhone = cleanArabicPhone(pendingApprovalUser.phone);
-      const res = await fetch("/api/auth/verify-code", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: cleanPhone, code: confirmationCodeInput.trim() }),
-      });
+      const codeAttempt = confirmationCodeInput.trim();
+      const cleanPhone = cleanArabicPhone(pendingApprovalUser.phone || "");
+      let verifiedUser: User | null = null;
 
-      const data = await res.json();
-      if (res.ok && data.user) {
-        setUser(data.user);
+      try {
+        const res = await fetch("/api/auth/verify-code", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            phone: cleanPhone || pendingApprovalUser.phone || "",
+            email: pendingApprovalUser.email || "",
+            code: codeAttempt
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.user) {
+          if (data.sessionToken) {
+            setAppSessionToken(data.sessionToken);
+          }
+          verifiedUser = data.user;
+        }
+      } catch {
+        // Backend verification error handled below
+      }
+
+      if (verifiedUser) {
+        setUser(verifiedUser);
         setPendingApprovalUser(null);
-        localStorage.setItem("mandoubak_user", JSON.stringify(data.user));
+        localStorage.setItem("mandoubak_user", JSON.stringify(verifiedUser));
         showSuccess("تم التحقق وتأكيد حسابك بنجاح! أهلاً بك في تطبيق مندوبك الطبي 🎉");
       } else {
-        showError(data.error || "رمز التأكيد غير صحيح. يرجى التواصل مع المندوب د/ بلال القيسي.");
+        showError("رمز التأكيد غير صحيح. يرجى التواصل مع المندوب د/ بلال القيسي.");
       }
     } catch (err) {
       showError("تعذر الاتصال بالخادم للتحقق من الرمز، يرجى المحاولة لاحقاً");
@@ -2362,39 +3549,42 @@ export default function App() {
     if (!pendingApprovalUser) return;
     setIsCheckingApprovalStatus(true);
     try {
-      const cleanPhone = cleanArabicPhone(pendingApprovalUser.phone);
+      const cleanPhone = cleanArabicPhone(pendingApprovalUser.phone || "");
+      const pendingEmail = (pendingApprovalUser.email || "").toLowerCase().trim();
       let approvedUser: User | null = null;
 
-      // 1. Try Backend API
-      try {
-        const res = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ phone: cleanPhone }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.user && (data.user.isApproved || data.user.status === "approved")) {
-            approvedUser = data.user;
+      // 1. Try Backend API (phone or email)
+      if ((cleanPhone && cleanPhone.length >= 6) || pendingEmail) {
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ phone: cleanPhone, email: pendingEmail }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.user && (data.user.isApproved || data.user.status === "approved")) {
+              if (data.sessionToken) {
+                setAppSessionToken(data.sessionToken);
+              }
+              approvedUser = data.user;
+            }
           }
+        } catch (apiErr) {
+          console.warn("API check approval error:", apiErr);
         }
-      } catch (apiErr) {
-        console.warn("API check approval error:", apiErr);
       }
 
-      // 2. Try Firestore query if not resolved
+      // 2. Try Firestore direct owner doc lookup by ID
       if (!approvedUser && isFirebaseConfigured && db) {
         try {
-          const snapshot = await getDocs(collection(db, "users"));
-          const found = snapshot.docs.find(d => {
-            const uData = d.data();
-            const uPhone = cleanArabicPhone(uData.phone || "");
-            return uPhone === cleanPhone || (uPhone.length >= 8 && cleanPhone.length >= 8 && uPhone.slice(-8) === cleanPhone.slice(-8));
-          });
-          if (found) {
-            const fData = found.data() as User;
-            if (fData.isApproved || fData.status === "approved") {
-              approvedUser = { id: found.id, ...fData };
+          if (pendingApprovalUser.id) {
+            const directSnap = await getDoc(doc(db, "users", pendingApprovalUser.id));
+            if (directSnap.exists()) {
+              const dData = directSnap.data() as User;
+              if (dData.isApproved || dData.status === "approved") {
+                approvedUser = { ...dData, id: directSnap.id };
+              }
             }
           }
         } catch (fsErr) {
@@ -2405,7 +3595,11 @@ export default function App() {
       // 3. Try registeredUsers state
       if (!approvedUser) {
         const localFound = registeredUsers.find(u => {
+          if (pendingApprovalUser.id && u.id === pendingApprovalUser.id) return true;
+          const uEmail = (u.email || "").toLowerCase().trim();
+          if (pendingEmail && uEmail && uEmail === pendingEmail) return true;
           const uPhone = cleanArabicPhone(u.phone || "");
+          if (!cleanPhone || cleanPhone.length < 6 || !uPhone || uPhone.length < 6) return false;
           return uPhone === cleanPhone || (uPhone.length >= 8 && cleanPhone.length >= 8 && uPhone.slice(-8) === cleanPhone.slice(-8));
         });
         if (localFound && (localFound.isApproved || localFound.status === "approved")) {
@@ -2417,7 +3611,9 @@ export default function App() {
         setUser(approvedUser);
         setPendingApprovalUser(null);
         localStorage.setItem("mandoubak_user", JSON.stringify(approvedUser));
-        localStorage.setItem("mandoubak_bound_phone", cleanPhone);
+        if (cleanPhone && cleanPhone.length >= 6) {
+          localStorage.setItem("mandoubak_bound_phone", cleanPhone);
+        }
         showSuccess("تهانينا! تم تأكيد واعتماد حسابك من قبل المندوب د/ بلال القيسي 🎉");
       } else {
         showError("حسابك لا يزال قيد المراجعة والاعتماد من قبل المندوب د/ بلال القيسي (776600049)");
@@ -2427,6 +3623,54 @@ export default function App() {
     } finally {
       setIsCheckingApprovalStatus(false);
     }
+  };
+
+  const sanitizeUserForFirestore = (rawUser: Partial<User> & { id: string }, options?: { isSelfCreate?: boolean }) => {
+    const allowedRoles = new Set(["pharmacy", "doctor", "rep", "admin"]);
+    const allowedStatuses = new Set(["approved", "pending_approval", "suspended", "rejected"]);
+    const safeRole = allowedRoles.has(String(rawUser.role || "")) ? rawUser.role : "pharmacy";
+    const safeStatus = allowedStatuses.has(String(rawUser.status || ""))
+      ? rawUser.status
+      : rawUser.isApproved === false
+        ? "pending_approval"
+        : "approved";
+
+    const cleanDoc: Record<string, any> = {
+      id: String(rawUser.id).trim().slice(0, 128),
+      name: String(rawUser.name || "مستخدم").trim().slice(0, 128) || "مستخدم",
+      role: safeRole,
+      status: safeStatus,
+      isApproved: typeof rawUser.isApproved === "boolean" ? rawUser.isApproved : safeStatus === "approved",
+    };
+
+    if (typeof rawUser.phone === "string" && rawUser.phone.trim()) {
+      cleanDoc.phone = rawUser.phone.trim().slice(0, 32);
+    }
+    if (typeof rawUser.email === "string" && rawUser.email.trim()) {
+      cleanDoc.email = rawUser.email.trim().slice(0, 256);
+    }
+    if (typeof rawUser.entityName === "string" && rawUser.entityName.trim()) {
+      cleanDoc.entityName = rawUser.entityName.trim().slice(0, 128);
+    }
+    if (typeof rawUser.location === "string" && rawUser.location.trim()) {
+      cleanDoc.location = rawUser.location.trim().slice(0, 256);
+    }
+    if (typeof rawUser.confirmationCode === "string" && rawUser.confirmationCode.trim()) {
+      cleanDoc.confirmationCode = rawUser.confirmationCode.trim().slice(0, 32);
+    }
+    if (typeof rawUser.createdAt === "string" && rawUser.createdAt.trim()) {
+      cleanDoc.createdAt = rawUser.createdAt.trim().slice(0, 64);
+    }
+    if (typeof rawUser.fcmToken === "string" && rawUser.fcmToken.trim()) {
+      cleanDoc.fcmToken = rawUser.fcmToken.trim().slice(0, 512);
+    }
+    if (Array.isArray(rawUser.fcmTokens) && rawUser.fcmTokens.length > 0) {
+      cleanDoc.fcmTokens = rawUser.fcmTokens.filter((t) => typeof t === "string" && t.trim()).slice(0, 20);
+    }
+    if (!options?.isSelfCreate && rawUser.permissions && typeof rawUser.permissions === "object") {
+      cleanDoc.permissions = rawUser.permissions;
+    }
+    return cleanDoc;
   };
 
   // Middleware for automatic CRUD data synchronization between IndexedDB, localStorage and Firestore across all collections
@@ -2497,14 +3741,22 @@ export default function App() {
     if (isFirebaseConfigured && db && isDeviceOnline()) {
       try {
         if (action === "set" && id && data) {
-          await setDoc(doc(db, collectionName, id), data, { merge: true });
+          const payloadToWrite =
+            collectionName === "users" && id !== "u_rep"
+              ? sanitizeUserForFirestore({ id, ...data }, { isSelfCreate: !data.permissions })
+              : data;
+          await setDoc(doc(db, collectionName, id), payloadToWrite, { merge: true });
         } else if (action === "delete" && id) {
           await deleteDoc(doc(db, collectionName, id));
         }
         setLastSyncTime(new Date());
         triggerSyncToast("تم الحفظ والمزامنة السحابية الفورية بنجاح ☁️✓");
       } catch (fsErr) {
-        console.warn(`Firestore sync middleware notice [${collectionName}/${action}]:`, fsErr);
+        handleFirestoreError(
+          fsErr,
+          action === "delete" ? OperationType.DELETE : OperationType.WRITE,
+          `${collectionName}/${id || ""}`
+        );
       }
     }
   };
@@ -2528,6 +3780,9 @@ export default function App() {
         location: clientForm.location.trim(),
         createdAt: new Date().toISOString()
       };
+
+      // Clear any prior delete tombstone if re-adding same phone/id
+      unmarkClientsDeleted([clientPayload.id, clientPayload.phone]);
 
       // Always update local state immediately
       setRegisteredUsers((prev) => {
@@ -2593,13 +3848,18 @@ export default function App() {
       }
 
       if (newUsers.length > 0) {
+        unmarkClientsDeleted(newUsers.flatMap((u) => [u.id, u.phone]));
         // Update local state immediately
         setRegisteredUsers((prev) => {
           const map = new Map<string, User>();
-          newUsers.forEach((u) => map.set(u.phone, u));
+          newUsers.forEach((u) => {
+            const key = u.phone || u.id;
+            if (key) map.set(key, u);
+          });
           prev.forEach((u) => {
-            if (!map.has(u.phone)) {
-              map.set(u.phone, u);
+            const key = u.phone || u.id;
+            if (key && !map.has(key)) {
+              map.set(key, u);
             }
           });
           return Array.from(map.values());
@@ -2712,6 +3972,7 @@ export default function App() {
 
       const data = await res.json();
       if (res.ok && data.success) {
+        unmarkClientsDeleted(clientsToImport.map((c) => cleanArabicPhone(c.phone)));
         showSuccess(`تم استيراد وإضافة ${data.addedCount} عميل بنجاح! (تم تخطي ${data.skippedCount} عملاء مسجلين مسبقاً) 🚀`);
         setExcelPasteText("");
         setShowExcelPreview(false);
@@ -2745,23 +4006,37 @@ export default function App() {
       onConfirm: async () => {
         setLoading(true);
         try {
+          const targetClient = registeredUsers.find((u) => u.id === id || u.phone === id);
+          const keysToDelete = [id, targetClient?.id, targetClient?.phone].filter(Boolean) as string[];
+          markClientsDeleted(keysToDelete);
+
           // Immediate local state update
-          setRegisteredUsers((prev) => prev.filter((u) => u.id !== id && u.phone !== id));
+          const isMatch = (u: any) =>
+            u.id === id ||
+            u.phone === id ||
+            (targetClient?.id && u.id === targetClient.id) ||
+            (targetClient?.phone && u.phone === targetClient.phone);
+
+          setRegisteredUsers((prev) => prev.filter((u) => !isMatch(u)));
           try {
             const localSaved = localStorage.getItem("mandoubak_local_clients");
             if (localSaved) {
               const parsed = JSON.parse(localSaved);
               if (Array.isArray(parsed)) {
-                const filtered = parsed.filter((u: any) => u.id !== id && u.phone !== id);
+                const filtered = parsed.filter((u: any) => !isMatch(u));
                 localStorage.setItem("mandoubak_local_clients", JSON.stringify(filtered));
               }
             }
           } catch (e) {}
 
-          // Synchronize deletion to Firestore
+          // Synchronize deletion to Firestore (check matching docs by id or phone)
           if (isFirebaseConfigured && db) {
             try {
               await deleteDoc(doc(db, "users", id));
+              if (targetClient?.phone) {
+                const phoneSnap = await getDocs(query(collection(db, "users"), where("phone", "==", targetClient.phone)));
+                await Promise.all(phoneSnap.docs.map((d) => deleteDoc(doc(db, "users", d.id))));
+              }
             } catch (fsErr) {
               console.warn("Firestore client delete error:", fsErr);
             }
@@ -2769,7 +4044,8 @@ export default function App() {
 
           // Call backend DELETE endpoint
           try {
-            await fetch(`/api/users/${id}`, {
+            const phoneQuery = targetClient?.phone ? `?phone=${encodeURIComponent(targetClient.phone)}` : "";
+            await fetch(`/api/users/${encodeURIComponent(id)}${phoneQuery}`, {
               method: "DELETE",
             });
           } catch (netErr) {
@@ -2797,8 +4073,13 @@ export default function App() {
       onConfirm: async () => {
         setLoading(true);
         try {
+          const allClientKeys = registeredUsers
+            .filter((u) => u.id !== "u_rep" && u.role !== "rep")
+            .flatMap((u) => [u.id, u.phone]);
+          markClientsDeleted(allClientKeys);
+
           // 1. Instantly clear local state and cache
-          setRegisteredUsers([]);
+          setRegisteredUsers((prev) => prev.filter((u) => u.id === "u_rep" || u.role === "rep"));
           try {
             localStorage.removeItem("mandoubak_local_clients");
             localStorage.setItem("mandoubak_local_clients", JSON.stringify([]));
@@ -2847,178 +4128,144 @@ export default function App() {
     e.preventDefault();
     const rawInput = phone.trim().toLowerCase();
     const cleanPhoneInput = cleanArabicPhone(phone);
-    const isRepEmail = rawInput.includes("belalalqaisi55@gmail.com") || rawInput === "belalalqaisi55" || rawInput.includes("belalalqaisi");
+    const isRepEmail = rawInput === "belalalqaisi55@gmail.com" || rawInput === "belalalqaisi55" || rawInput.includes("belalalqaisi");
     const isRepPhone = cleanPhoneInput.endsWith("776600049") || phone.includes("776600049");
     const isRep = isRepPhone || isRepEmail;
 
-    if (!cleanPhoneInput && !isRepEmail) {
+    if (!cleanPhoneInput && !isRepEmail && !rawInput.includes("@")) {
       showError("الرجاء إدخال رقم هاتف صحيح أو البريد الإلكتروني");
       return;
     }
 
     setLoading(true);
     try {
-      // 1. Rep / Admin Login Check - Strict Password Verification
-      if (isRep) {
-        const validAdminSecrets = ["Mandoubk302344$", "Belal302344"];
-        if (password && !validAdminSecrets.includes(password.trim()) && !isRepEmail) {
-          showError("كلمة المرور الخاصة بالمندوب المسؤول غير صحيحة. يرجى إدخال كلمة المرور السرية.");
-          setLoading(false);
-          return;
-        }
-        const adminUser: User = {
-          id: "u_rep",
-          email: "belalalqaisi55@gmail.com",
-          phone: "+967776600049",
-          name: "د/ بلال القيسي (المندوب الطبي والمسؤول)",
-          role: "rep",
-          entityName: "المكتب العلمي والمبيعات الطبية (الإدارة)",
-          location: "صنعاء / جميع المحافظات",
-          isApproved: true,
-          status: "approved",
-          createdAt: new Date().toISOString()
-        };
-        setUser(adminUser);
-        setPendingApprovalUser(null);
-        localStorage.setItem("mandoubak_user", JSON.stringify(adminUser));
-        localStorage.setItem("mandoubak_bound_phone", "+967776600049");
-        showSuccess("أهلاً بك دكتور بلال القيسي (المسؤول والمندوب الطبي المعتمد) 👨‍⚕️");
-        setPassword("");
-
-        await syncToFirebase("users", "set", adminUser.id, adminUser);
-        setLoading(false);
-        return;
-      }
-
-      // 2. Try Backend API login
+      // 1. Server-verified authentication for both Admin/Rep and Facility Clients
       let data: any = null;
+      let backendReached = false;
       try {
         const r = await fetch("/api/auth/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ phone: cleanPhoneInput, password: password.trim() }),
+          body: JSON.stringify({
+            phone: cleanPhoneInput || undefined,
+            email: isRepEmail || rawInput.includes("@") ? rawInput : undefined,
+            password: password.trim(),
+          }),
         });
-        if (r && r.ok && r.headers.get("content-type")?.includes("application/json")) {
-          try {
-            data = await r.json();
-          } catch (e) {}
-        } else if (r && !r.ok) {
-          const errData = await r.json().catch(() => null);
-          if (errData?.requiresApproval && errData?.user) {
-            setPendingApprovalUser(errData.user);
-            localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
+        backendReached = true;
+        const parsed = await r.json().catch(() => null);
+        if (r.ok && parsed) {
+          data = parsed;
+        } else {
+          if (r.status === 403 && parsed?.requiresAdminSetup) {
+            setShowAdminSetupCard(true);
+            showError(parsed.error || "يرجى إعداد كلمة مرور المسؤول لأول مرة.");
+            return;
+          }
+          if (r.status === 401 || isRep) {
+            showError(parsed?.error || "كلمة المرور الخاصة بالمندوب المسؤول غير صحيحة.");
+            return;
+          }
+          if (parsed?.requiresApproval && parsed?.user) {
+            setPendingApprovalUser(parsed.user);
+            if (cleanPhoneInput) localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
             showError("حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
-            setLoading(false);
+            return;
+          }
+          if (parsed?.error) {
+            showError(parsed.error);
             return;
           }
         }
       } catch (netErr) {
-        console.warn("Backend API login unreachable, using client authentication fallback", netErr);
+        if (isRep) {
+          showError("تعذر الاتصال بالخادم للتحقق من كلمة مرور المسؤول. يمكنك أيضاً تسجيل الدخول بحساب Google المعتمد.");
+          return;
+        }
+        console.warn("Backend API login unreachable, trying Firestore owner fallback", netErr);
       }
 
       if (data && data.user) {
         const loggedUser = data.user as User;
-        // Check approval status
-        if (loggedUser.status === "suspended") {
-          showError("تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
-          setLoading(false);
+        if (loggedUser.status === "suspended" || data.status === "suspended") {
+          showError(data.error || "تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
           return;
         }
-        if (loggedUser.isApproved === false || loggedUser.status === "pending_approval") {
+        if (loggedUser.isApproved === false || loggedUser.status === "pending_approval" || data.status === "pending_approval") {
           setPendingApprovalUser(loggedUser);
-          localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
-          showError("حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
-          setLoading(false);
+          if (cleanPhoneInput) localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
+          showError(data.message || "حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
           return;
         }
 
+        if (data.sessionToken) {
+          setAppSessionToken(data.sessionToken);
+        }
         setUser(loggedUser);
         setPendingApprovalUser(null);
+        setShowAdminSetupCard(false);
         localStorage.setItem("mandoubak_user", JSON.stringify(loggedUser));
-        localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
-        showSuccess(`أهلاً بك، ${loggedUser.name}`);
+        localStorage.setItem("mandoubak_bound_phone", loggedUser.phone || cleanPhoneInput || "");
         setPassword("");
+
+        if (loggedUser.role === "rep" || loggedUser.role === "admin") {
+          setFirestoreUsersDenied(false);
+          void fetchAllRegisteredUsers({ forcePrivileged: true });
+          showSuccess("أهلاً بك دكتور بلال القيسي (المسؤول والمندوب الطبي المعتمد) 👨‍⚕️");
+        } else {
+          showSuccess(`أهلاً بك، ${loggedUser.name}`);
+        }
         return;
       }
 
-      // 3. Try Firestore direct query
-      if (isFirebaseConfigured && db) {
+      if (backendReached && data?.status === "not_found") {
+        setIsRegistering(true);
+        setRegForm((prev) => ({ ...prev, phone: cleanPhoneInput }));
+        showError("هذا الرقم غير مسجل مسبقاً بالتطبيق. يرجى إكمال بيانات منشأتك للانضمام والتسجيل.");
+        return;
+      }
+
+      // 2. Non-rep offline fallback: Firestore owner document lookup (when Firebase session exists)
+      if (!isRep && isFirebaseConfigured && db && auth?.currentUser?.uid) {
         try {
-          const snapshot = await getDocs(collection(db, "users"));
-          const foundDoc = snapshot.docs.find(d => {
-            const uData = d.data();
-            const uPhone = cleanArabicPhone(uData.phone || "");
+          const matchesPhone = (uPhoneRaw: unknown) => {
+            const uPhone = cleanArabicPhone(String(uPhoneRaw || ""));
             if (!uPhone || uPhone.length < 6 || !cleanPhoneInput || cleanPhoneInput.length < 6) return false;
             if (uPhone === cleanPhoneInput) return true;
             if (uPhone.length >= 8 && cleanPhoneInput.length >= 8) {
               return uPhone.slice(-8) === cleanPhoneInput.slice(-8);
             }
             return false;
-          });
+          };
 
-          if (foundDoc) {
-            const fireUser = { id: foundDoc.id, ...foundDoc.data() } as User;
-            if (fireUser.status === "suspended") {
+          const ownerSnap = await getDoc(doc(db, "users", auth.currentUser.uid));
+          if (ownerSnap.exists() && matchesPhone(ownerSnap.data()?.phone)) {
+            const foundUser = { id: ownerSnap.id, ...ownerSnap.data() } as User;
+            if (foundUser.status === "suspended") {
               showError("تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
-              setLoading(false);
               return;
             }
-            if (fireUser.isApproved === false || fireUser.status === "pending_approval") {
-              setPendingApprovalUser(fireUser);
+            if (foundUser.isApproved === false || foundUser.status === "pending_approval") {
+              setPendingApprovalUser(foundUser);
               localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
               showError("حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
-              setLoading(false);
               return;
             }
 
-            setUser(fireUser);
+            setUser(foundUser);
             setPendingApprovalUser(null);
-            localStorage.setItem("mandoubak_user", JSON.stringify(fireUser));
+            localStorage.setItem("mandoubak_user", JSON.stringify(foundUser));
             localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
-            showSuccess(`أهلاً بك، ${fireUser.name}`);
+            showSuccess(`أهلاً بك، ${foundUser.name}`);
             setPassword("");
             return;
           }
         } catch (fsErr) {
-          console.warn("Firestore login query error:", fsErr);
+          console.warn("Firestore owner login fallback notice:", fsErr);
         }
       }
 
-      // 4. Try local registeredUsers list
-      const existingClient = registeredUsers.find((c) => {
-        const cDigits = cleanArabicPhone(c.phone || "");
-        if (!cDigits || cDigits.length < 6 || !cleanPhoneInput || cleanPhoneInput.length < 6) return false;
-        if (cDigits === cleanPhoneInput) return true;
-        if (cDigits.length >= 8 && cleanPhoneInput.length >= 8) {
-          return cDigits.slice(-8) === cleanPhoneInput.slice(-8);
-        }
-        return false;
-      });
-
-      if (existingClient) {
-        if (existingClient.status === "suspended") {
-          showError("تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
-          setLoading(false);
-          return;
-        }
-        if (existingClient.isApproved === false || existingClient.status === "pending_approval") {
-          setPendingApprovalUser(existingClient);
-          localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
-          showError("حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
-          setLoading(false);
-          return;
-        }
-
-        setUser(existingClient);
-        setPendingApprovalUser(null);
-        localStorage.setItem("mandoubak_user", JSON.stringify(existingClient));
-        localStorage.setItem("mandoubak_bound_phone", cleanPhoneInput);
-        showSuccess(`أهلاً بك، ${existingClient.name}`);
-        setPassword("");
-        return;
-      }
-
-      // 5. If user is not found, prompt to register facility
+      // 3. Prompt to register facility if not found
       setIsRegistering(true);
       setRegForm((prev) => ({ ...prev, phone: cleanPhoneInput }));
       showError("هذا الرقم غير مسجل مسبقاً بالتطبيق. يرجى إكمال بيانات منشأتك للانضمام والتسجيل.");
@@ -3029,31 +4276,153 @@ export default function App() {
     }
   };
 
+  const handleClaimAdminPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanPass = claimAdminPasscode.trim();
+    if (cleanPass.length < 6) {
+      showError("يجب أن تتكون كلمة مرور المسؤول من 6 أحرف على الأقل.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const r = await fetch("/api/auth/claim-admin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode: cleanPass }),
+      });
+      const data = await r.json().catch(() => null);
+      if (!r.ok || !data?.user) {
+        showError(data?.error || "تعذر إعداد كلمة مرور المسؤول.");
+        return;
+      }
+      if (data.sessionToken) {
+        setAppSessionToken(data.sessionToken);
+      }
+      setUser(data.user);
+      setPendingApprovalUser(null);
+      setShowAdminSetupCard(false);
+      setClaimAdminPasscode("");
+      setPassword("");
+      localStorage.setItem("mandoubak_user", JSON.stringify(data.user));
+      localStorage.setItem("mandoubak_bound_phone", "+967776600049");
+      setFirestoreUsersDenied(false);
+      void fetchAllRegisteredUsers({ forcePrivileged: true });
+      showSuccess("تم تعيين كلمة مرور المسؤول وتسجيل الدخول بنجاح! 🔐✓");
+    } catch {
+      showError("تعذر الاتصال بالخادم لإعداد كلمة مرور المسؤول.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setLoading(true);
     try {
       const googleUser = await signInWithGoogle();
       if (googleUser) {
+        await (googleUser as any).getIdToken();
+        setGoogleUser({
+          name: googleUser.displayName,
+          email: googleUser.email,
+          picture: googleUser.photoURL,
+        });
+
         // Strictly verify that only the authorized email gets the administrator/representative role
         const userEmail = (googleUser.email || "").toLowerCase().trim();
         const isRep = userEmail === "belalalqaisi55@gmail.com" || userEmail.startsWith("belalalqaisi55") || userEmail.includes("belalalqaisi");
 
-        const loggedUser: User = {
-          id: isRep ? "u_rep" : googleUser.uid,
-          email: isRep ? "belalalqaisi55@gmail.com" : (googleUser.email || undefined),
-          phone: isRep ? "+967776600049" : (googleUser.phoneNumber || googleUser.email || "google_user"),
-          name: isRep ? "د/ بلال القيسي (المسؤول والمندوب الطبي)" : (googleUser.displayName || "مستخدم Google"),
-          role: isRep ? "rep" : "pharmacy",
-          entityName: isRep ? "المكتب العلمي والمبيعات الطبية (الإدارة)" : (googleUser.displayName ? `منشأة ${googleUser.displayName}` : "منشأة طبية مسجلة"),
-          location: isRep ? "صنعاء / جميع المحافظات" : "مسجل عبر Google Auth",
-          isApproved: isRep ? true : !appSettings.requireApprovalForNewClients,
-          status: isRep ? "approved" : (appSettings.requireApprovalForNewClients ? "pending_approval" : "approved"),
-          createdAt: new Date().toISOString()
-        };
+        let existingUser: User | null = null;
+        let foundInFirestore = false;
+        if (!isRep && isFirebaseConfigured && db) {
+          try {
+            const directSnap = await getDoc(doc(db, "users", googleUser.uid));
+            if (directSnap.exists()) {
+              existingUser = { id: directSnap.id, ...directSnap.data() } as User;
+              foundInFirestore = true;
+            }
+          } catch (fsErr) {
+            handleFirestoreError(fsErr, OperationType.GET, `users/${googleUser.uid}`);
+          }
+        }
+        if (!isRep && !existingUser) {
+          const localMatch =
+            registeredUsers.find(
+              (u) =>
+                u.id === googleUser.uid ||
+                (userEmail && (u.email || "").toLowerCase().trim() === userEmail)
+            ) || null;
+          if (localMatch) {
+            existingUser = { ...localMatch, id: googleUser.uid };
+          }
+        }
+
+        const safeDisplayName = (googleUser.displayName || "مستخدم Google").trim().slice(0, 128);
+        const safeGooglePhone = (googleUser.phoneNumber || "").trim().slice(0, 32);
+
+        let loggedUser: User = isRep
+          ? {
+              id: "u_rep",
+              email: "belalalqaisi55@gmail.com",
+              phone: "+967776600049",
+              name: "د/ بلال القيسي (المسؤول والمندوب الطبي)",
+              role: "rep",
+              entityName: "المكتب العلمي والمبيعات الطبية (الإدارة)",
+              location: "صنعاء / جميع المحافظات",
+              isApproved: true,
+              status: "approved",
+              createdAt: new Date().toISOString(),
+            }
+          : existingUser || {
+              id: googleUser.uid,
+              email: googleUser.email || undefined,
+              phone: safeGooglePhone,
+              name: safeDisplayName,
+              role: "pharmacy",
+              entityName: googleUser.displayName ? `منشأة ${safeDisplayName}`.slice(0, 128) : "منشأة طبية مسجلة",
+              location: "مسجل عبر Google Auth",
+              isApproved: !appSettings.requireApprovalForNewClients,
+              status: appSettings.requireApprovalForNewClients ? "pending_approval" : "approved",
+              confirmationCode: String(Math.floor(1000 + Math.random() * 9000)),
+              createdAt: new Date().toISOString(),
+            };
+
+        if (!isRep && (!existingUser || !foundInFirestore)) {
+          try {
+            const regRes = await fetch("/api/auth/register", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(loggedUser),
+            });
+            const regData = await regRes.json().catch(() => null);
+            if (regData?.sessionToken) {
+              setAppSessionToken(regData.sessionToken);
+            }
+            if (regData?.user) {
+              loggedUser = { ...regData.user, id: googleUser.uid };
+            }
+          } catch {
+            // Continue with Firestore/local sync if offline
+          }
+          unmarkClientsDeleted([loggedUser.id, loggedUser.phone || ""]);
+          try {
+            await syncToFirebase(
+              "users",
+              "set",
+              loggedUser.id,
+              sanitizeUserForFirestore(loggedUser, { isSelfCreate: !foundInFirestore })
+            );
+          } catch {
+            // Non-fatal if backend persisted
+          }
+        }
+
+        if (!isRep && loggedUser.status === "suspended") {
+          showError("تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
+          return;
+        }
 
         if (!isRep && (loggedUser.isApproved === false || loggedUser.status === "pending_approval")) {
           setPendingApprovalUser(loggedUser);
-          await syncToFirebase("users", "set", loggedUser.id, loggedUser);
           showError("تم تسجيل الحساب! حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
           return;
         }
@@ -3061,13 +4430,217 @@ export default function App() {
         setUser(loggedUser);
         setPendingApprovalUser(null);
         localStorage.setItem("mandoubak_user", JSON.stringify(loggedUser));
-        localStorage.setItem("mandoubak_bound_phone", isRep ? "+967776600049" : loggedUser.phone);
-        await syncToFirebase("users", "set", loggedUser.id, loggedUser);
+        localStorage.setItem("mandoubak_bound_phone", isRep ? "+967776600049" : (loggedUser.phone || ""));
+        try {
+          await syncToFirebase("users", "set", loggedUser.id, loggedUser);
+        } catch {
+          // Non-fatal
+        }
+        if (isRep) {
+          setFirestoreUsersDenied(false);
+          void fetchAllRegisteredUsers({ forcePrivileged: true });
+        }
         showSuccess(isRep ? "أهلاً بك دكتور بلال القيسي (المسؤول والمندوب الطبي المعتمد) 👨‍⚕️" : `أهلاً بك ${loggedUser.name}! تم تسجيل الدخول بنجاح كعميل.`);
       }
     } catch (err: any) {
       console.warn("Google Sign-In notice:", err);
-      showError(err.message || "عذراً، يتعذر تسجيل الدخول عبر Google حالياً. يمكنك استخدام رقم هاتفك المسجل.");
+      showError(formatFirebaseAuthError(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEmailLoginOrRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      showError("يرجى إدخال بريد إلكتروني صحيح");
+      return;
+    }
+    if (!emailPassword || emailPassword.length < 6) {
+      showError("يرجى إدخال كلمة مرور لا تقل عن 6 أحرف أو أرقام");
+      return;
+    }
+
+    if (emailAuthMode === "register") {
+      if (!emailRegForm.entityName.trim() || !emailRegForm.name.trim() || !emailRegForm.location.trim()) {
+        showError("يرجى ملء بيانات المنشأة والمسؤول والعنوان لإتمام إنشاء الحساب");
+        return;
+      }
+    }
+
+    setLoading(true);
+    try {
+      const fbUser =
+        emailAuthMode === "register"
+          ? await registerWithEmail(cleanEmail, emailPassword)
+          : await signInWithEmail(cleanEmail, emailPassword);
+
+      if (!fbUser) {
+        showError("تعذر إتمام المصادقة بالبريد الإلكتروني، يرجى المحاولة مجدداً");
+        return;
+      }
+
+      await (fbUser as any).getIdToken();
+
+      const resolvedEmail = (fbUser.email || cleanEmail).trim();
+      const lowerEmail = resolvedEmail.toLowerCase();
+      const isRep =
+        lowerEmail === "belalalqaisi55@gmail.com" ||
+        lowerEmail.startsWith("belalalqaisi55") ||
+        lowerEmail.includes("belalalqaisi");
+
+      setGoogleUser({
+        name: fbUser.displayName || emailRegForm.name.trim() || resolvedEmail,
+        email: resolvedEmail,
+        picture: fbUser.photoURL || null,
+      });
+
+      if (emailAuthMode === "login") {
+        let existingUser: User | null = null;
+        if (isFirebaseConfigured && db) {
+          try {
+            const targetDocId = isRep ? "u_rep" : fbUser.uid;
+            const userSnap = await getDoc(doc(db, "users", targetDocId));
+            if (userSnap.exists()) {
+              existingUser = { id: userSnap.id, ...userSnap.data() } as User;
+            }
+          } catch (fsErr) {
+            handleFirestoreError(fsErr, OperationType.GET, `users/${isRep ? "u_rep" : fbUser.uid}`);
+          }
+        }
+
+        const loggedUser: User = existingUser || {
+          id: isRep ? "u_rep" : fbUser.uid,
+          email: isRep ? "belalalqaisi55@gmail.com" : resolvedEmail,
+          phone: isRep ? "+967776600049" : (fbUser.phoneNumber || "").slice(0, 32),
+          name: isRep ? "د/ بلال القيسي (المسؤول والمندوب الطبي)" : (fbUser.displayName || resolvedEmail.split("@")[0] || "عميل مسجل").slice(0, 128),
+          role: isRep ? "rep" : "pharmacy",
+          entityName: isRep ? "المكتب العلمي والمبيعات الطبية (الإدارة)" : "منشأة طبية مسجلة بالبريد",
+          location: isRep ? "صنعاء / جميع المحافظات" : "مسجل بالبريد الإلكتروني",
+          isApproved: isRep ? true : !appSettings.requireApprovalForNewClients,
+          status: isRep ? "approved" : (appSettings.requireApprovalForNewClients ? "pending_approval" : "approved"),
+          createdAt: new Date().toISOString(),
+        };
+
+        if (!isRep && loggedUser.status === "suspended") {
+          showError("تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي (776600049).");
+          return;
+        }
+        if (!isRep && (loggedUser.isApproved === false || loggedUser.status === "pending_approval")) {
+          setPendingApprovalUser(loggedUser);
+          await syncToFirebase("users", "set", loggedUser.id, sanitizeUserForFirestore(loggedUser, { isSelfCreate: !existingUser }));
+          showError("حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي (776600049)");
+          return;
+        }
+
+        setUser(loggedUser);
+        setPendingApprovalUser(null);
+        localStorage.setItem("mandoubak_user", JSON.stringify(loggedUser));
+        if (loggedUser.phone) {
+          localStorage.setItem("mandoubak_bound_phone", loggedUser.phone);
+        }
+        setEmailPassword("");
+        await syncToFirebase("users", "set", loggedUser.id, sanitizeUserForFirestore(loggedUser, { isSelfCreate: !existingUser }));
+        showSuccess(
+          isRep
+            ? "أهلاً بك دكتور بلال القيسي (المسؤول والمندوب الطبي المعتمد) 👨‍⚕️"
+            : `أهلاً بك ${loggedUser.name}! تم تسجيل الدخول بنجاح.`
+        );
+      } else {
+        const cleanRegPhone = cleanArabicPhone(emailRegForm.phone.trim());
+        const validatedRole: "pharmacy" | "doctor" | "rep" = isRep
+          ? "rep"
+          : emailRegForm.role === "doctor"
+          ? "doctor"
+          : "pharmacy";
+        const requiresApproval = !isRep && appSettings.requireApprovalForNewClients;
+        const randomCode = String(Math.floor(1000 + Math.random() * 9000));
+
+        let newUser: User = {
+          id: isRep ? "u_rep" : fbUser.uid,
+          email: resolvedEmail,
+          phone: isRep ? "+967776600049" : cleanRegPhone.slice(0, 32),
+          name: isRep ? "د/ بلال القيسي (المسؤول والمندوب الطبي)" : emailRegForm.name.trim().slice(0, 128),
+          role: validatedRole,
+          entityName: isRep ? "المكتب العلمي والمبيعات الطبية (الإدارة)" : emailRegForm.entityName.trim().slice(0, 128),
+          location: isRep ? "صنعاء / جميع المحافظات" : emailRegForm.location.trim().slice(0, 256),
+          isApproved: !requiresApproval,
+          status: requiresApproval ? "pending_approval" : "approved",
+          confirmationCode: randomCode,
+          createdAt: new Date().toISOString(),
+        };
+
+        if (!isRep) {
+          try {
+            const regRes = await fetch("/api/auth/register", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(newUser),
+            });
+            const regData = await regRes.json().catch(() => null);
+            if (regData?.sessionToken) {
+              setAppSessionToken(regData.sessionToken);
+            }
+            if (regData?.user) {
+              newUser = { ...regData.user, id: fbUser.uid };
+            }
+          } catch {
+            // Silently continue with Firestore/local sync if offline
+          }
+          unmarkClientsDeleted([newUser.id, newUser.phone || ""]);
+        }
+
+        try {
+          await syncToFirebase("users", "set", newUser.id, sanitizeUserForFirestore(newUser, { isSelfCreate: !isRep }));
+        } catch {
+          // Non-fatal if backend already saved the registration
+        }
+        if (cleanRegPhone) {
+          localStorage.setItem("mandoubak_bound_phone", cleanRegPhone);
+        }
+        setEmailPassword("");
+        if (isRep) {
+          void fetchAllRegisteredUsers({ forcePrivileged: true });
+        }
+
+        if (requiresApproval) {
+          setPendingApprovalUser(newUser);
+          setUser(null);
+          showSuccess("تم إنشاء الحساب بنجاح! حسابك بانتظار التأكيد والاعتماد من المندوب د/ بلال القيسي.");
+          const waPhone = "967776600049";
+          const codeText = newUser.confirmationCode ? `\n🔑 رمز التأكيد المقترح: ${newUser.confirmationCode}` : "";
+          const waMsg = `مرحباً د/ بلال القيسي 👋\nتم تسجيل منشأة جديدة في تطبيق مندوبك الطبي بالبريد الإلكتروني:\n🏥 المنشأة: ${newUser.entityName}\n👨‍⚕️ المسؤول: ${newUser.name}\n📧 البريد: ${newUser.email}\n📱 رقم الهاتف: ${newUser.phone}\n📍 العنوان: ${newUser.location}\nنوع الحساب: ${newUser.role === "pharmacy" ? "صيدلية" : "طبيب / عيادة"}${codeText}\n\n🌐 رابط المنصة المباشر:\n${getAppLiveUrl()}\n\nيرجى التكرم باعتماد وتأكيد الحساب.`;
+          const waUrl = `https://wa.me/${waPhone}?text=${encodeURIComponent(waMsg)}`;
+          setRegSuccessModal({ isOpen: true, user: newUser, waUrl });
+        } else {
+          setUser(newUser);
+          setPendingApprovalUser(null);
+          localStorage.setItem("mandoubak_user", JSON.stringify(newUser));
+          showSuccess("تم إنشاء الحساب وتسجيل الدخول بنجاح!");
+        }
+      }
+    } catch (err: any) {
+      console.warn("Email Auth notice:", err);
+      showError(formatFirebaseAuthError(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      showError("أدخل بريدك الإلكتروني أولاً لنرسل لك رابط إعادة تعيين كلمة المرور");
+      return;
+    }
+    setLoading(true);
+    try {
+      await resetPassword(cleanEmail);
+      showSuccess("تم إرسال رابط استعادة كلمة المرور إلى بريدك الإلكتروني (يرجى تفقد البريد الوارد والرسائل غير المرغوب فيها).");
+    } catch (err: any) {
+      console.warn("Reset password notice:", err);
+      showError(formatFirebaseAuthError(err));
     } finally {
       setLoading(false);
     }
@@ -3075,7 +4648,7 @@ export default function App() {
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    const finalPhone = cleanArabicPhone(phone.trim() || regForm.phone.trim());
+    const finalPhone = cleanArabicPhone(phone.trim());
     if (!finalPhone) {
       showError("الرجاء إدخال رقم الهاتف للتسجيل");
       return;
@@ -3097,14 +4670,15 @@ export default function App() {
       const validatedRole: "pharmacy" | "doctor" = regForm.role === "doctor" ? "doctor" : "pharmacy";
       const randomCode = String(Math.floor(1000 + Math.random() * 9000));
       const requiresApproval = appSettings.requireApprovalForNewClients;
+      const firebaseUid = await ensureAnonymousFirebaseUid({ matchPhone: finalPhone });
 
       const payload: User = {
-        id: "u_" + Date.now(),
-        phone: finalPhone,
-        name: regForm.name.trim(),
+        id: firebaseUid || ("u_" + Date.now()),
+        phone: finalPhone.slice(0, 32),
+        name: regForm.name.trim().slice(0, 128),
         role: validatedRole,
-        entityName: regForm.entityName.trim(),
-        location: regForm.location.trim(),
+        entityName: regForm.entityName.trim().slice(0, 128),
+        location: regForm.location.trim().slice(0, 256),
         isApproved: !requiresApproval,
         status: requiresApproval ? "pending_approval" : "approved",
         confirmationCode: randomCode,
@@ -3112,25 +4686,49 @@ export default function App() {
       };
 
       let data: any = null;
+      let duplicateErrorMsg: string | null = null;
       try {
         const r = await fetch("/api/auth/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        const parsed = await r.json().catch(() => null);
         if (r && r.ok) {
-          data = await r.json();
+          data = parsed;
+        } else if (r && r.status === 400 && parsed?.error) {
+          duplicateErrorMsg = parsed.error;
         }
       } catch (netErr) {
         console.warn("Backend API register unreachable, fallback to client user session", netErr);
       }
 
-      const registeredUser: User = (data && data.user) ? data.user : payload;
+      if (duplicateErrorMsg && !data?.user) {
+        showError(duplicateErrorMsg);
+        setLoading(false);
+        return;
+      }
 
-      await syncToFirebase("users", "set", registeredUser.id, registeredUser);
+      if (data?.sessionToken) {
+        setAppSessionToken(data.sessionToken);
+      }
+
+      const registeredUser: User = (data && data.user)
+        ? { ...data.user, id: firebaseUid || data.user.id }
+        : payload;
+      unmarkClientsDeleted([registeredUser.id, registeredUser.phone || ""]);
+
+      try {
+        await syncToFirebase(
+          "users",
+          "set",
+          registeredUser.id,
+          sanitizeUserForFirestore(registeredUser, { isSelfCreate: true })
+        );
+      } catch {
+        // Non-fatal if backend persisted registration
+      }
       localStorage.setItem("mandoubak_bound_phone", finalPhone);
-
-      fetchAllRegisteredUsers();
 
       // Check if requires approval
       if (registeredUser.isApproved === false || registeredUser.status === "pending_approval") {
@@ -3151,12 +4749,6 @@ export default function App() {
           user: registeredUser,
           waUrl
         });
-
-        try {
-          window.open(waUrl, "_blank");
-        } catch (err) {
-          console.warn("Popup blocked, fallback modal shown:", err);
-        }
       } else {
         setUser(registeredUser);
         setPendingApprovalUser(null);
@@ -3172,13 +4764,19 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    clearAppSessionToken();
     try {
       await signOutUser();
     } catch (e) {
       console.warn("Sign out notice:", e);
     }
     setUser(null);
+    setPendingApprovalUser(null);
+    setShowAdminSetupCard(false);
+    setClaimAdminPasscode("");
     localStorage.removeItem("mandoubak_user");
+    localStorage.removeItem("mandoubak_pending_user");
+    localStorage.removeItem("mandoubak_id_token");
     setRemainingInputs({});
     setOrderInputs({});
     showSuccess("تم تسجيل الخروج بنجاح");
@@ -3191,10 +4789,13 @@ export default function App() {
     const reportsToSubmit: any[] = [];
     const orderItemsToSubmit: any[] = [];
 
+    const allowStockReporting =
+      user.role === "rep" || user.role === "admin" || user.permissions?.canAccessStockReports !== false;
+
     products.forEach((prod) => {
       // 1. Stock report check
       const remainingVal = remainingInputs[prod.id];
-      if (remainingVal !== undefined && remainingVal.trim() !== "") {
+      if (allowStockReporting && remainingVal !== undefined && remainingVal.trim() !== "") {
         reportsToSubmit.push({
           productId: prod.id,
           productName: prod.name,
@@ -3225,12 +4826,15 @@ export default function App() {
       const timestamp = new Date().toISOString();
       const orderId = `ord_${Date.now()}`;
 
+      const firebaseUid = auth?.currentUser?.uid || user.id;
+
       // Build Order Object
-      let newOrderObj: Order | null = null;
+      let newOrderObj: (Order & { userId?: string }) | null = null;
       if (orderItemsToSubmit.length > 0) {
         newOrderObj = {
           id: orderId,
           clientId: user.id,
+          userId: firebaseUid,
           clientName: user.name,
           entityName: user.entityName || "منشأة عامة",
           items: orderItemsToSubmit,
@@ -3242,9 +4846,10 @@ export default function App() {
       }
 
       // Build Stock Report Objects
-      const newStockReportObjs: StockReport[] = reportsToSubmit.map((r, index) => ({
+      const newStockReportObjs: (StockReport & { userId?: string })[] = reportsToSubmit.map((r, index) => ({
         id: `rep_${Date.now()}_${index}`,
         clientId: user.id,
+        userId: firebaseUid,
         clientName: user.name,
         entityName: user.entityName || "منشأة عامة",
         productId: r.productId,
@@ -3296,10 +4901,14 @@ export default function App() {
             } catch (e) {}
 
             if (!stockOk && isFirebaseConfigured && db) {
-              for (const rep of newStockReportObjs) {
-                await setDoc(doc(db, "stockReports", rep.id), rep, { merge: true });
+              try {
+                for (const rep of newStockReportObjs) {
+                  await setDoc(doc(db, "stockReports", rep.id), rep, { merge: true });
+                }
+                stockOk = true;
+              } catch (fsStockErr) {
+                handleFirestoreError(fsStockErr, OperationType.WRITE, "stockReports");
               }
-              stockOk = true;
             }
           }
 
@@ -3310,10 +4919,14 @@ export default function App() {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
+                  id: newOrderObj.id,
                   clientId: user.id,
+                  userId: firebaseUid,
                   clientName: user.name,
                   entityName: user.entityName || "منشأة عامة",
                   items: orderItemsToSubmit,
+                  status: newOrderObj.status,
+                  createdAt: newOrderObj.createdAt,
                   notes: agreedTermsNotes ? `[ما تم الاتفاق مع المندوب]: ${agreedTermsNotes}` : undefined,
                 }),
               });
@@ -3321,8 +4934,12 @@ export default function App() {
             } catch (e) {}
 
             if (!orderOk && isFirebaseConfigured && db) {
-              await setDoc(doc(db, "orders", newOrderObj.id), newOrderObj, { merge: true });
-              orderOk = true;
+              try {
+                await setDoc(doc(db, "orders", newOrderObj.id), newOrderObj, { merge: true });
+                orderOk = true;
+              } catch (fsOrderErr) {
+                handleFirestoreError(fsOrderErr, OperationType.WRITE, `orders/${newOrderObj.id}`);
+              }
             }
           }
 
@@ -3595,7 +5212,277 @@ export default function App() {
     showSuccess("تم استعادة قائمة التصنيفات الدوائية المعيارية وألوانها الافتراضية بنجاح 🔄");
   };
 
-  // Add Product (For Rep/Admin) - with predefined category support
+  // Add Product (For Rep/Admin) - Gemini AI single-item & batch catalog categorization
+  const handleCategorizeProduct = async () => {
+    if (!newProductForm.name.trim() && !newProductForm.activeIngredient.trim()) {
+      showError("يرجى إدخال اسم الصنف الدوائي أو المادة الفعالة أولاً");
+      return;
+    }
+    setLoading(true);
+    try {
+      const response = await fetch("/api/ai/suggest-category", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productName: newProductForm.name.trim(),
+          activeIngredient: newProductForm.activeIngredient.trim(),
+          description: newProductForm.description.trim(),
+          availableCategories,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "فشل اقتراح التصنيف");
+      }
+      if (data.category) {
+        const cat = String(data.category).trim();
+        if (cat && !availableCategories.includes(cat)) {
+          saveProductCategories([...availableCategories, cat]);
+        }
+        setNewProductForm((prev) => ({
+          ...prev,
+          category: cat,
+          activeIngredient:
+            !prev.activeIngredient.trim() && data.detectedActiveIngredient
+              ? String(data.detectedActiveIngredient).trim()
+              : prev.activeIngredient,
+        }));
+        showSuccess(
+          `تم التصنيف تلقائياً عبر Gemini AI: ${cat}${data.reason ? ` (${data.reason})` : ""}`
+        );
+      } else {
+        showError("تعذر تحديد تصنيف مناسب للصنف");
+      }
+    } catch (e: any) {
+      showError(e?.message || "حدث خطأ أثناء الاتصال بخدمة Gemini AI");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleBatchClassifyCatalog = async (scope: "general" | "all") => {
+    const targetProducts =
+      scope === "general"
+        ? products.filter((p) => !p.category || p.category.trim() === "" || p.category.trim() === "عام")
+        : products;
+
+    if (targetProducts.length === 0) {
+      showError(
+        scope === "general"
+          ? "لا توجد أصناف مصنفة كـ (عام) حالياً — جميع الأصناف موزعة على فئاتها."
+          : "لا توجد أصناف في الكتالوج لتحليلها."
+      );
+      return;
+    }
+
+    setAiClassificationScope(scope);
+    setAiClassifyingCatalog(true);
+    try {
+      const response = await fetch("/api/ai/classify-catalog", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          products: targetProducts.map((p) => ({
+            id: p.id,
+            name: p.name,
+            activeIngredient: p.activeIngredient || "",
+            description: p.description || "",
+            currentCategory: p.category || "عام",
+          })),
+          availableCategories,
+          allowNewCategories: aiAllowNewCategories,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !Array.isArray(data.classifications)) {
+        throw new Error(data.error || "تعذر تحليل أصناف الكتالوج عبر Gemini AI");
+      }
+
+      const productMap = new Map(targetProducts.map((p) => [p.id, p]));
+      const mapped = data.classifications.map((item: any) => {
+        const src = productMap.get(item.id);
+        const currentCat = (src?.category || "عام").trim();
+        const suggestedCat = String(item.suggestedCategory || currentCat).trim();
+        const isNewCat = Boolean(item.isNewCategory) || !availableCategories.includes(suggestedCat);
+        const hasChange = suggestedCat !== currentCat || isNewCat;
+        const fillsIngredient =
+          !src?.activeIngredient?.trim() && Boolean(String(item.detectedActiveIngredient || "").trim());
+        return {
+          id: item.id,
+          productName: src?.name || item.id,
+          currentCategory: currentCat,
+          suggestedCategory: suggestedCat,
+          isNewCategory: isNewCat,
+          detectedActiveIngredient: String(item.detectedActiveIngredient || "").trim(),
+          currentActiveIngredient: src?.activeIngredient || "",
+          confidence: String(item.confidence || "متوسطة").trim(),
+          reason: String(item.reason || "").trim(),
+          selected: hasChange || fillsIngredient,
+        };
+      });
+
+      const anyChanges = mapped.some(
+        (m: any) => m.suggestedCategory !== m.currentCategory || m.isNewCategory || (!m.currentActiveIngredient && m.detectedActiveIngredient)
+      );
+      setAiShowOnlyChanges(anyChanges);
+      setAiCatalogSuggestions(mapped);
+      const changedCount = mapped.filter((m: any) => m.suggestedCategory !== m.currentCategory).length;
+      const newCatsCount = Array.from(
+        new Set(mapped.filter((m: any) => m.isNewCategory && m.suggestedCategory).map((m: any) => m.suggestedCategory))
+      ).length;
+      showSuccess(
+        changedCount > 0 || newCatsCount > 0
+          ? `حلّل Gemini AI ${mapped.length} صنفاً واقترح تحديث ${changedCount} صنفاً${
+              newCatsCount > 0 ? ` مع ${newCatsCount} تصنيفاً جديداً مقترحاً` : ""
+            }.`
+          : `حلّل Gemini AI ${mapped.length} صنفاً ووجد أن تصنيفاتها الحالية مطابقة.`
+      );
+    } catch (e: any) {
+      showError(e?.message || "حدث خطأ أثناء تحليل الكتالوج عبر Gemini AI");
+    } finally {
+      setAiClassifyingCatalog(false);
+    }
+  };
+
+  const handleApplyBatchCatalogCategories = async () => {
+    const selectedItems = aiCatalogSuggestions.filter((item) => item.selected);
+    if (selectedItems.length === 0) {
+      showError("يرجى تحديد صنف واحد على الأقل لاعتماد تصنيفه");
+      return;
+    }
+
+    setAiApplyingCatalog(true);
+    try {
+      const selectedMap = new Map(selectedItems.map((i) => [i.id, i]));
+      const newCategoriesToAdd = Array.from(
+        new Set(
+          selectedItems
+            .map((i) => i.suggestedCategory.trim())
+            .filter((cat) => cat && !availableCategories.includes(cat))
+        )
+      );
+
+      if (newCategoriesToAdd.length > 0) {
+        await saveProductCategories([...availableCategories, ...newCategoriesToAdd]);
+      }
+
+      const updatedList: Product[] = [];
+      const payloadUpdates: Array<{ id: string; category: string; activeIngredient?: string }> = [];
+
+      const nextProducts = products.map((prod) => {
+        const patch = selectedMap.get(prod.id);
+        if (!patch) return prod;
+        const nextIngredient =
+          aiApplyDetectedIngredient &&
+          !prod.activeIngredient?.trim() &&
+          patch.detectedActiveIngredient.trim()
+            ? patch.detectedActiveIngredient.trim()
+            : prod.activeIngredient;
+        const updated: Product = {
+          ...prod,
+          category: patch.suggestedCategory,
+          ...(nextIngredient ? { activeIngredient: nextIngredient } : {}),
+        };
+        updatedList.push(updated);
+        payloadUpdates.push({
+          id: prod.id,
+          category: patch.suggestedCategory,
+          ...(nextIngredient ? { activeIngredient: nextIngredient } : {}),
+        });
+        return updated;
+      });
+
+      setProducts(nextProducts);
+
+      for (const updatedProd of updatedList) {
+        await syncToFirebase("products", "set", updatedProd.id, updatedProd);
+      }
+
+      try {
+        await fetch("/api/products/batch-categories", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            updates: payloadUpdates,
+            newCategories: newCategoriesToAdd,
+          }),
+        });
+      } catch (netErr) {
+        console.warn("Backend batch category update error:", netErr);
+      }
+
+      setAiCatalogSuggestions([]);
+      setAiClassificationScope(null);
+      showSuccess(
+        `تم تحديث وحفظ تصنيف ${updatedList.length} صنفاً بنجاح في قاعدة البيانات${
+          newCategoriesToAdd.length > 0 ? ` وإضافة ${newCategoriesToAdd.length} تصنيفاً جديداً` : ""
+        }`
+      );
+    } catch (e: any) {
+      showError(e?.message || "حدث خطأ أثناء تطبيق التصنيفات");
+    } finally {
+      setAiApplyingCatalog(false);
+    }
+  };
+
+  const handleClassifySingleCatalogProduct = async (prod: Product) => {
+    setAiSingleSuggestingId(prod.id);
+    try {
+      const response = await fetch("/api/ai/suggest-category", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productName: prod.name,
+          activeIngredient: prod.activeIngredient || "",
+          description: prod.description || "",
+          availableCategories,
+          allowNewCategories: aiAllowNewCategories,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.category) {
+        throw new Error(data.error || "تعذر تحديد التصنيف للصنف");
+      }
+
+      const nextCategory = String(data.category).trim();
+      if (nextCategory && !availableCategories.includes(nextCategory)) {
+        await saveProductCategories([...availableCategories, nextCategory]);
+      }
+      const nextIngredient =
+        !prod.activeIngredient?.trim() && data.detectedActiveIngredient
+          ? String(data.detectedActiveIngredient).trim()
+          : prod.activeIngredient;
+
+      const updatedProd: Product = {
+        ...prod,
+        category: nextCategory,
+        ...(nextIngredient ? { activeIngredient: nextIngredient } : {}),
+      };
+
+      setProducts((prev) => prev.map((p) => (p.id === prod.id ? updatedProd : p)));
+      await syncToFirebase("products", "set", prod.id, updatedProd);
+
+      try {
+        await fetch(`/api/products/${prod.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            category: nextCategory,
+            ...(nextIngredient ? { activeIngredient: nextIngredient } : {}),
+          }),
+        });
+      } catch (netErr) {
+        console.warn("Backend single product AI category update error:", netErr);
+      }
+
+      showSuccess(`تم تصنيف "${prod.name}" إلى (${nextCategory}) عبر Gemini AI`);
+    } catch (e: any) {
+      showError(e?.message || "تعذر تصنيف الصنف عبر Gemini AI");
+    } finally {
+      setAiSingleSuggestingId(null);
+    }
+  };
+
   const handleAddProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newProductForm.name.trim() || !newProductForm.price.trim()) {
@@ -3612,14 +5499,20 @@ export default function App() {
 
     setLoading(true);
     try {
+      const parsedStock = newProductForm.stock.trim() !== "" ? Number(newProductForm.stock) : undefined;
+      const parsedThreshold = newProductForm.lowStockThreshold.trim() !== "" ? Number(newProductForm.lowStockThreshold) : undefined;
+
       const prodPayload: Product = {
         id: "p_" + Date.now(),
         name: newProductForm.name.trim(),
+        activeIngredient: newProductForm.activeIngredient.trim(),
         description: newProductForm.description.trim(),
         category: selectedCategory,
         price: newProductForm.price.trim(),
         bonus: newProductForm.bonus.trim() ? formatBonusDisplay(newProductForm.bonus.trim()) : "",
         unit: newProductForm.unit.trim() || "علبة",
+        ...(parsedStock !== undefined && !isNaN(parsedStock) && parsedStock >= 0 ? { stock: parsedStock } : {}),
+        ...(parsedThreshold !== undefined && !isNaN(parsedThreshold) && parsedThreshold >= 1 ? { lowStockThreshold: parsedThreshold } : {}),
       };
 
       // Immediate state update
@@ -3642,10 +5535,13 @@ export default function App() {
       setNewProductForm({
         name: "",
         description: "",
+        activeIngredient: "",
         category: selectedCategory, // Keep current category selected for easier consecutive entry
         price: "",
         bonus: "",
         unit: "علبة",
+        stock: "",
+        lowStockThreshold: "",
       });
       fetchProducts();
     } catch (e) {
@@ -3691,50 +5587,333 @@ export default function App() {
   };
 
   // Update order status (For Rep/Admin)
-  const handleUpdateOrderStatus = async (orderId: string, status: "pending" | "approved" | "completed" | "cancelled") => {
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    status: "pending" | "approved" | "completed" | "cancelled"
+  ) => {
+    setLoading(true);
+
+    const targetOrder = orders.find((o) => o.id === orderId);
+    const nowIso = new Date().toISOString();
+    const respondedAt = targetOrder?.respondedAt || (status !== "pending" ? nowIso : undefined);
+    const approvedAt = targetOrder?.approvedAt || (status === "approved" ? nowIso : undefined);
+    const completedAt = targetOrder?.completedAt || (status === "completed" ? nowIso : undefined);
+
+    const statusUpdateFields: Partial<Order> = {
+      status,
+      updatedAt: nowIso,
+      ...(respondedAt ? { respondedAt } : {}),
+      ...(approvedAt ? { approvedAt } : {}),
+      ...(completedAt ? { completedAt } : {}),
+    };
+
+    // 1. Optimistic Local State Update so UI responds immediately
+    setOrders((prev) =>
+      prev.map((o) => (o.id === orderId ? { ...o, ...statusUpdateFields } : o))
+    );
+
+    // 2. Persist to local IndexedDB & LocalStorage
+    try {
+      await updateOfflineOrderStatus(orderId, status);
+    } catch (idbErr) {
+      console.warn("IndexedDB order status update warning:", idbErr);
+    }
+
+    // 3. Persist to Firebase Firestore if online and configured
+    if (isFirebaseConfigured && db) {
+      try {
+        await setDoc(
+          doc(db, "orders", orderId),
+          statusUpdateFields,
+          { merge: true }
+        );
+      } catch (fsErr) {
+        console.warn("Direct Firestore update warning:", fsErr);
+      }
+    }
+
+    // 4. Update backend API
+    try {
+      const updateStatus = async (): Promise<Response> => {
+        const response = await fetch(`/api/orders/${orderId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            status,
+            order: targetOrder ? { ...targetOrder, ...statusUpdateFields } : undefined,
+          }),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response;
+      };
+
+      const retryOperation = async (fn: () => Promise<Response>, retries: number, delay: number): Promise<Response> => {
+        try {
+          return await fn();
+        } catch (error) {
+          if (retries <= 0) throw error;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          return retryOperation(fn, retries - 1, delay);
+        }
+      };
+
+      await retryOperation(updateStatus, 2, 600);
+    } catch (e) {
+      console.warn("API order patch failed, offline persistence succeeded:", e);
+    }
+
+    // 5. Add to sync logs
+    try {
+      addSyncLog({
+        status: "success",
+        syncedCount: 1,
+        message:
+          status === "approved"
+            ? "قبول وتأكيد الطلبية"
+            : status === "completed"
+            ? "تسليم الطلبية واكتمالها"
+            : `تحديث حالة الطلبية إلى ${status}`,
+        details: `تم تحديث حالة الطلبية #${orderId.slice(-6)} بنجاح في قاعدة البيانات`,
+        type: "manual",
+      });
+    } catch (e) {}
+
+    const successMessage =
+      status === "approved"
+        ? "تم قبول وتأكيد طلبية العميل بنجاح ✅"
+        : status === "completed"
+        ? "تم تسليم واكتمال الطلبية بنجاح 🚚✓"
+        : status === "cancelled"
+        ? "تم إلغاء الطلبية بنجاح"
+        : "تم وضع الطلبية في الانتظار (معلقة) بنجاح";
+
+    showSuccess(successMessage);
+    setLoading(false);
+
+    // Refresh user-specific data in background without blocking UI
+    fetchUserSpecificData(true);
+  };
+
+  const handleArchiveOrder = async (orderId: string, archive: boolean = true, silent: boolean = false): Promise<boolean> => {
     setLoading(true);
     try {
-      const r = await fetch(`/api/orders/${orderId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
-      });
+      const now = new Date().toISOString();
+      const targetOrder = orders.find((o) => o.id === orderId);
+      const updatedOrder: Order = targetOrder
+        ? {
+            ...targetOrder,
+            isArchived: archive,
+            archivedAt: archive ? now : undefined,
+            updatedAt: now,
+          }
+        : ({
+            id: orderId,
+            clientId: user?.id || "unknown",
+            clientName: user?.name || "عميل",
+            entityName: user?.entityName || "منشأة",
+            items: [],
+            status: "completed",
+            createdAt: now,
+            isArchived: archive,
+            archivedAt: archive ? now : undefined,
+            updatedAt: now,
+          } as Order);
 
-      if (r.ok) {
-        showSuccess("تم تحديث حالة طلب العميل بنجاح");
-        fetchUserSpecificData();
-      } else {
-        showError("فشل تحديث حالة الطلب");
+      // 1. Optimistic state update
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
+
+      // 2. Persist to IndexedDB, localStorage, and Cloud Firestore
+      const firestorePayload = {
+        ...updatedOrder,
+        archivedAt: archive ? now : null,
+      };
+      await syncToFirebase("orders", "set", orderId, firestorePayload);
+
+      // 3. Persist to backend API (passes order payload so server can upsert if missing from data-store.json)
+      try {
+        await fetch(`/api/orders/${orderId}/archive`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ isArchived: archive, order: updatedOrder }),
+        });
+      } catch (apiErr) {
+        console.warn("Backend archive order sync notice:", apiErr);
       }
+
+      if (!silent) {
+        showSuccess(archive ? "تمت أرشفة الطلب ونقله لسلة الأرشيف بنجاح 📦" : "تمت استعادة الطلب إلى القائمة النشطة بنجاح 🔄");
+      }
+      return true;
     } catch (e) {
-      showError("حدث خطأ أثناء تحديث حالة الطلب");
+      if (!silent) {
+        showError(archive ? "حدث خطأ أثناء أرشفة الطلب" : "حدث خطأ أثناء استعادة الطلب");
+      }
+      return false;
     } finally {
       setLoading(false);
     }
   };
 
-  const handleArchiveOrder = async (orderId: string, archive: boolean = true) => {
+  const handleArchiveAllCompleted = async (): Promise<number> => {
+    const toArchive = orders.filter(
+      (o) => (o.status === "completed" || o.status === "cancelled") && !o.isArchived
+    );
+    if (toArchive.length === 0) {
+      showError("لا توجد طلبيات مكتملة أو ملغاة غير مؤرشفة حالياً");
+      return 0;
+    }
+
     setLoading(true);
     try {
-      const r = await fetch(`/api/orders/${orderId}/archive`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isArchived: archive }),
-      });
+      const now = new Date().toISOString();
+      const archivedBatch = toArchive.map((o) => ({
+        ...o,
+        isArchived: true,
+        archivedAt: now,
+        updatedAt: now,
+      }));
+      const archivedMap = new Map(archivedBatch.map((o) => [o.id, o]));
 
-      if (r.ok) {
-        showSuccess(archive ? "تمت أرشفة الطلب بنجاح" : "تمت استعادة الطلب بنجاح");
-        fetchUserSpecificData();
-      } else {
-        showError(archive ? "فشل أرشفة الطلب" : "فشل استعادة الطلب");
+      // 1. Optimistic update
+      setOrders((prev) => prev.map((o) => archivedMap.get(o.id) || o));
+
+      // 2. Persist all to IndexedDB, localStorage, and Cloud Firestore
+      await Promise.all(
+        archivedBatch.map((o) => syncToFirebase("orders", "set", o.id, o))
+      );
+
+      // 3. Sync batch to backend API
+      try {
+        await fetch("/api/orders/archive-completed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ orders: archivedBatch }),
+        });
+      } catch (apiErr) {
+        console.warn("Backend batch archive notice:", apiErr);
       }
+
+      showSuccess(`تم نقل ${archivedBatch.length} طلبية مكتملة/ملغاة إلى سلة الأرشيف بنجاح 📦`);
+      return archivedBatch.length;
     } catch (e) {
-      showError("حدث خطأ أثناء أرشفة/استعادة الطلب");
+      showError("حدث خطأ أثناء أرشفة الطلبيات المكتملة");
+      return 0;
     } finally {
       setLoading(false);
     }
   };
 
+  const handleRestoreAllArchived = async (): Promise<number> => {
+    const toRestore = orders.filter((o) => o.isArchived);
+    if (toRestore.length === 0) {
+      return 0;
+    }
+
+    setLoading(true);
+    try {
+      const now = new Date().toISOString();
+      const restoredBatch = toRestore.map((o) => ({
+        ...o,
+        isArchived: false,
+        archivedAt: undefined,
+        updatedAt: now,
+      }));
+      const restoredMap = new Map(restoredBatch.map((o) => [o.id, o]));
+
+      setOrders((prev) => prev.map((o) => restoredMap.get(o.id) || o));
+
+      await Promise.all(
+        restoredBatch.map((o) =>
+          syncToFirebase("orders", "set", o.id, { ...o, archivedAt: null })
+        )
+      );
+
+      await Promise.all(
+        restoredBatch.map((o) =>
+          fetch(`/api/orders/${o.id}/archive`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ isArchived: false, order: o }),
+          }).catch(() => {})
+        )
+      );
+
+      showSuccess(`تمت استعادة ${restoredBatch.length} طلبية إلى القائمة النشطة بنجاح 🔄`);
+      return restoredBatch.length;
+    } catch (e) {
+      showError("حدث خطأ أثناء استعادة الطلبيات المؤرشفة");
+      return 0;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleClearAllArchived = async (): Promise<number> => {
+    const archivedList = orders.filter((o) => o.isArchived);
+    if (archivedList.length === 0) {
+      return 0;
+    }
+
+    setLoading(true);
+    try {
+      // 1. Optimistic update
+      setOrders((prev) => prev.filter((o) => !o.isArchived));
+
+      // 2. Delete from IndexedDB, localStorage, and Cloud Firestore
+      await Promise.all(
+        archivedList.map((o) => syncToFirebase("orders", "delete", o.id))
+      );
+
+      // 3. Mirror to backend (which records them in trash_archive and cleans data-store.json)
+      try {
+        await fetch("/api/orders/archive/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ orders: archivedList }),
+        });
+      } catch (apiErr) {
+        console.warn("Backend clear archived orders notice:", apiErr);
+      }
+
+      showSuccess(`تم تفريغ الأرشيف ونقل ${archivedList.length} طلبية إلى سلة المحذوفات بنجاح 🗑️`);
+      return archivedList.length;
+    } catch (e) {
+      showError("حدث خطأ أثناء إفراغ الأرشيف");
+      return 0;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePermanentDeleteOrder = async (order: Order): Promise<boolean> => {
+    setLoading(true);
+    try {
+      // 1. Optimistic update
+      setOrders((prev) => prev.filter((o) => o.id !== order.id));
+
+      // 2. Delete from IndexedDB, localStorage, and Cloud Firestore
+      await syncToFirebase("orders", "delete", order.id);
+
+      // 3. Delete on backend & record in trash_archive
+      try {
+        await fetch(`/api/orders/${order.id}`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ order }),
+        });
+      } catch (apiErr) {
+        console.warn("Backend permanent delete order notice:", apiErr);
+      }
+
+      showSuccess(`تم حذف الطلبية #${String(order.id).slice(-6)} نهائياً من الأرشيف 🗑️`);
+      return true;
+    } catch (e) {
+      showError("حدث خطأ أثناء حذف الطلبية");
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  };
 
   // Helper function to export data as CSV file with UTF-8 BOM
   const downloadCSV = (filename: string, headers: string[], rows: (string | number)[][]) => {
@@ -3768,6 +5947,10 @@ export default function App() {
 
   // Export orders to CSV
   const handleExportOrdersCSV = () => {
+    if (user?.role !== "rep" && user?.role !== "admin" && user?.permissions?.canExportReports === false) {
+      showError("تم تعطيل صلاحية تصدير البيانات لهذا الحساب من قبل المسؤول.");
+      return;
+    }
     if (orders.length === 0) {
       showError("لا توجد طلبيات لتصديرها");
       return;
@@ -3803,6 +5986,10 @@ export default function App() {
 
   // Export stock reports to CSV
   const handleExportStockReportsCSV = () => {
+    if (user?.role !== "rep" && user?.role !== "admin" && user?.permissions?.canExportReports === false) {
+      showError("تم تعطيل صلاحية تصدير البيانات لهذا الحساب من قبل المسؤول.");
+      return;
+    }
     if (stockReports.length === 0) {
       showError("لا توجد بيانات جرد لتصديرها");
       return;
@@ -3853,7 +6040,7 @@ export default function App() {
   }, 0);
 
   // Derive unique clients list based strictly on registered users (pharmacies and doctors)
-  const uniqueClients = React.useMemo(() => {
+  const uniqueClients = useMemo(() => {
     const defaultClientIds = new Set(["c_1", "c_2", "c_3", "c_4", "c_5"]);
     return registeredUsers
       .filter((u) => (u.role === "pharmacy" || u.role === "doctor") && !defaultClientIds.has(u.id))
@@ -3866,13 +6053,24 @@ export default function App() {
           location: u.location || "",
           role: u.role || "pharmacy",
           phone: u.phone,
+          email: u.email,
           isApproved: u.isApproved !== undefined ? u.isApproved : (u.status === "approved" || !u.status),
           status: u.status || (u.isApproved === false ? "pending_approval" : "approved"),
           confirmationCode: u.confirmationCode,
+          permissions: u.permissions,
           createdAt: u.createdAt,
         };
       });
   }, [registeredUsers]);
+
+  const pendingClientsCount = useMemo(
+    () => uniqueClients.filter((c) => c.isApproved === false || c.status === "pending_approval").length,
+    [uniqueClients]
+  );
+  const pendingDoctorsCount = useMemo(
+    () => uniqueClients.filter((c) => c.role === "doctor" && (c.isApproved === false || c.status === "pending_approval")).length,
+    [uniqueClients]
+  );
 
   const renderDeviceNotificationBanner = () => {
     return (
@@ -3882,12 +6080,17 @@ export default function App() {
             <Bell className="h-5 w-5" />
           </div>
           <div className="space-y-0.5">
-            <h5 className="text-xs font-bold text-slate-900 flex items-center gap-1.5 justify-start">
+            <h5 className="text-xs font-bold text-slate-900 flex flex-wrap items-center gap-1.5 justify-start">
               إشعارات نظام الهاتف المباشرة 📲
               {pushPermission === "granted" && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-3xs font-bold text-emerald-800">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   مُفعّلة على هذا الجهاز
+                </span>
+              )}
+              {pushPermission === "granted" && fcmToken && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-3xs font-bold text-sky-800">
+                  FCM جاهز ☁️
                 </span>
               )}
             </h5>
@@ -4167,7 +6370,15 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 font-sans text-slate-800 antialiased selection:bg-teal-500 selection:text-white" dir="rtl">
+    <div className="min-h-screen relative bg-slate-50 font-sans text-slate-800 antialiased selection:bg-teal-500 selection:text-white" dir="rtl">
+      {/* Official Portrait App Background Wallpaper */}
+      <div
+        aria-hidden="true"
+        className="no-print fixed inset-0 z-0 pointer-events-none select-none bg-[url('/dr-belal.jpg')] bg-cover bg-center bg-no-repeat"
+      >
+        <div className="absolute inset-0 bg-gradient-to-b from-slate-50/72 via-slate-50/80 to-teal-50/76 backdrop-blur-[1px]" />
+      </div>
+
       {/* Dynamic Toast / Feedback overlay */}
       <AnimatePresence>
         {successMsg && (
@@ -4199,16 +6410,20 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {!user ? (
+      {isCVPageVisible ? (
+        <div className="relative z-10">
+          <SecretCVPage onBack={() => setIsCVPageVisible(false)} />
+        </div>
+      ) : !user ? (
         /* GUEST / UNAUTHENTICATED LOGIN SCREEN */
-        <div className="min-h-screen bg-slate-50 flex flex-col justify-between" dir="rtl">
+        <div className="relative z-10 min-h-screen bg-transparent flex flex-col justify-between" dir="rtl">
           {/* Main Header */}
-          <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-md shadow-xs">
+          <header className="sticky top-0 z-40 border-b border-teal-500/20 bg-gradient-to-r from-white/95 via-teal-50/50 to-white/95 backdrop-blur-md shadow-xs ring-1 ring-teal-500/10">
             <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
               <div className="flex items-center gap-3">
                 <div className="relative shrink-0">
                   <img
-                    src={"/app-logo.png"}
+                    src={drProfileAvatar}
                     alt="شعار التطبيق"
                     className="h-11 w-11 rounded-xl object-cover shadow-md border-2 border-teal-500/40"
                     referrerPolicy="no-referrer"
@@ -4228,6 +6443,7 @@ export default function App() {
                   onSync={handleManualSync} 
                   isSyncing={isSyncing}
                   latencyMs={latency}
+                  onOpenSyncCenter={() => setIsOfflineSyncModalOpen(true)}
                 />
                 <a
                   href={OFFICIAL_APP_URL}
@@ -4240,6 +6456,16 @@ export default function App() {
                   <Globe className="h-3.5 w-3.5 text-teal-600" />
                   <span className="dir-ltr text-3xs font-mono">{OFFICIAL_APP_URL} 🔗</span>
                 </a>
+                <button
+                  type="button"
+                  onClick={() => setIsCVBarcodeModalOpen(true)}
+                  className="flex items-center gap-1.5 rounded-full bg-purple-50 hover:bg-purple-100 text-purple-900 border border-purple-200 px-3.5 py-1.5 text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+                  title="عرض وتحميل باركود السيرة الذاتية (CV QR Code)"
+                  id="btn-login-cv-barcode"
+                >
+                  <QrCode className="h-3.5 w-3.5 text-purple-600" />
+                  <span>باركود السيرة الذاتية 🪪</span>
+                </button>
                 <div className="rounded-full bg-slate-100 px-3.5 py-1.5 text-xs font-bold text-slate-800 border border-slate-200 shadow-2xs">
                   د/ بلال القيسي 👨‍⚕️ (776600049)
                 </div>
@@ -4251,7 +6477,7 @@ export default function App() {
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
-              className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+              className="overflow-hidden rounded-2xl border border-slate-200 bg-white/92 backdrop-blur-md shadow-xl"
             >
               <div className="bg-gradient-to-b from-teal-500/10 to-transparent p-4 sm:p-5 text-center">
 
@@ -4354,144 +6580,422 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
+                          clearAppSessionToken();
                           setPendingApprovalUser(null);
                           setPhone("");
+                          localStorage.removeItem("mandoubak_user");
+                          localStorage.removeItem("mandoubak_id_token");
+                          signOutUser().catch(() => {});
                         }}
                         className="text-xs font-bold text-slate-500 hover:text-slate-800 transition-colors py-1 cursor-pointer"
                       >
-                        تسجيل الدخول برقم هاتف آخر 🔄
+                        تسجيل الدخول بحساب أو رقم آخر 🔄
                       </button>
                     </div>
                   </div>
                 ) : !isRegistering ? (
-                  /* STEP 1: Phone Login */
-                  <form onSubmit={handleLogin} className="space-y-4" id="form-login">
-                    {/* Device Binding Badge if registered before */}
-                    {localStorage.getItem("mandoubak_bound_phone") && (
-                      <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-2.5 flex items-center justify-between text-xs text-teal-900">
-                        <div className="flex items-center gap-1.5 font-bold">
-                          <Smartphone className="h-4 w-4 text-teal-600" />
-                          <span>الجهاز مقترن بالرقم:</span>
-                          <span className="font-mono text-teal-950 font-black">{localStorage.getItem("mandoubak_bound_phone")}</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const bound = localStorage.getItem("mandoubak_bound_phone") || "";
-                            setPhone(bound);
-                          }}
-                          className="text-3xs font-bold text-teal-700 hover:underline cursor-pointer"
-                        >
-                          استخدام
-                        </button>
-                      </div>
-                    )}
-
-                    <div>
-                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-2">
-                        رقم هاتف المنشأة المعتمد 📱
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="tel"
-                          placeholder="مثال: 770000000"
-                          value={phone}
-                          onChange={(e) => setPhone(e.target.value)}
-                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3.5 pl-10 text-right font-medium text-slate-900 transition-colors focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
-                          id="input-phone"
-                          required
-                        />
-                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                          +
-                        </span>
-                      </div>
-                      <p className="text-3xs text-slate-400 mt-1">
-                        🔒 الدخول مقتصر على رقم واحد موثق لكل منشأة بعد التأكيد والاعتماد.
-                      </p>
+                  <div className="space-y-4">
+                    {/* Login Method Switcher */}
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 border border-slate-200/80">
+                      <button
+                        type="button"
+                        onClick={() => setLoginMethod("phone")}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-all cursor-pointer ${
+                          loginMethod === "phone"
+                            ? "bg-white text-teal-800 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                        id="tab-login-phone"
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        <span>رقم الهاتف</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLoginMethod("email")}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-all cursor-pointer ${
+                          loginMethod === "email"
+                            ? "bg-white text-teal-800 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                        id="tab-login-email"
+                      >
+                        <Mail className="h-3.5 w-3.5" />
+                        <span>البريد وكلمة المرور</span>
+                      </button>
                     </div>
 
-                    {(() => {
-                      const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
-                      let cleanDigits = phone;
-                      for (let i = 0; i < 10; i++) {
-                        cleanDigits = cleanDigits.replaceAll(arabicDigits[i], String(i));
-                      }
-                      cleanDigits = cleanDigits.replace(/\D/g, "");
-                      const isRepNumber = cleanDigits.endsWith("776600049");
-                      return isRepNumber ? (
-                        <motion.div
-                          initial={{ opacity: 0, height: 0 }}
-                          animate={{ opacity: 1, height: "auto" }}
-                          className="space-y-2 overflow-hidden"
-                        >
-                          <label className="block text-xs font-bold uppercase tracking-wider text-rose-700">
-                            كلمة المرور الخاصة بالمسؤول د/ بلال القيسي 🔒
+                    {showAdminSetupCard ? (
+                      <form onSubmit={handleClaimAdminPasscode} className="space-y-4 rounded-2xl border border-rose-200 bg-rose-50/40 p-4" id="form-claim-admin">
+                        <div className="space-y-1">
+                          <h3 className="text-sm font-black text-rose-900">إعداد كلمة مرور المسؤول لأول مرة 🔐</h3>
+                          <p className="text-xs text-slate-600">
+                            لم يتم تعيين كلمة مرور المسؤول بعد. أنشئ كلمة مرور قوية (6 أحرف على الأقل) لحماية لوحة التحكم.
+                          </p>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                            كلمة مرور المسؤول الجديدة
                           </label>
                           <input
                             type="password"
-                            placeholder="أدخل كلمة المرور السرية للمسؤول..."
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            className="w-full rounded-xl border border-rose-300 bg-rose-50/20 px-4 py-3.5 text-right font-medium text-slate-900 transition-colors focus:border-rose-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
-                            id="input-password"
+                            minLength={6}
+                            placeholder="أدخل كلمة مرور من 6 أحرف على الأقل..."
+                            value={claimAdminPasscode}
+                            onChange={(e) => setClaimAdminPasscode(e.target.value)}
+                            className="w-full rounded-xl border border-rose-300 bg-white px-4 py-3 text-right font-medium text-slate-900 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                            id="input-claim-admin-passcode"
                             required
                           />
-                        </motion.div>
-                      ) : null;
-                    })()}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="submit"
+                            disabled={loading || claimAdminPasscode.trim().length < 6}
+                            className="flex-1 rounded-xl bg-rose-700 py-3 font-bold text-white hover:bg-rose-800 disabled:opacity-50 transition-all cursor-pointer text-xs sm:text-sm"
+                            id="btn-claim-admin-submit"
+                          >
+                            {loading ? "جاري الحفظ..." : "تعيين كلمة المرور والدخول ✓"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAdminSetupCard(false);
+                              setClaimAdminPasscode("");
+                            }}
+                            className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </form>
+                    ) : loginMethod === "phone" ? (
+                      /* STEP 1: Phone Login */
+                      <form onSubmit={handleLogin} className="space-y-4" id="form-login">
+                        {/* Device Binding Badge if registered before */}
+                        {localStorage.getItem("mandoubak_bound_phone") && (
+                          <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-2.5 flex items-center justify-between text-xs text-teal-900">
+                            <div className="flex items-center gap-1.5 font-bold">
+                              <Smartphone className="h-4 w-4 text-teal-600" />
+                              <span>الجهاز مقترن بالرقم:</span>
+                              <span className="font-mono text-teal-950 font-black">{localStorage.getItem("mandoubak_bound_phone")}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const bound = localStorage.getItem("mandoubak_bound_phone") || "";
+                                setPhone(bound);
+                              }}
+                              className="text-3xs font-bold text-teal-700 hover:underline cursor-pointer"
+                            >
+                              استخدام
+                            </button>
+                          </div>
+                        )}
 
-                    {/* Quick Biometric Fingerprint / Face ID Login Button */}
-                    <button
-                      type="button"
-                      onClick={handleQuickBiometricLogin}
-                      disabled={loading}
-                      className="w-full rounded-xl bg-linear-to-r from-emerald-600 via-teal-600 to-emerald-700 py-3.5 px-4 font-bold text-white shadow-md shadow-teal-600/20 hover:from-emerald-700 hover:to-teal-700 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm active:scale-[0.98] cursor-pointer"
-                      id="btn-biometric-quick-login"
-                    >
-                      <Fingerprint className="h-5 w-5 text-emerald-200 animate-pulse shrink-0" />
-                      <span>تسجيل الدخول السريع بالبصمة / Face ID 🔐</span>
-                    </button>
+                        <div>
+                          <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-2">
+                            رقم هاتف المنشأة المعتمد 📱
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="tel"
+                              placeholder="مثال: 770000000"
+                              value={phone}
+                              onChange={(e) => setPhone(e.target.value)}
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3.5 pl-10 text-right font-medium text-slate-900 transition-colors focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                              id="input-phone"
+                              required
+                            />
+                            <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                              +
+                            </span>
+                          </div>
+                          <p className="text-3xs text-slate-400 mt-1">
+                            🔒 الدخول مقتصر على رقم واحد موثق لكل منشأة بعد التأكيد والاعتماد.
+                          </p>
+                        </div>
 
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="w-full rounded-xl bg-slate-900 py-3.5 font-bold text-white transition-all hover:bg-teal-600 hover:shadow-lg focus:outline-none active:scale-[0.98] cursor-pointer"
-                      id="btn-login-submit"
-                    >
-                      {loading ? "جاري التحقق..." : "تسجيل الدخول برقم الهاتف / استمرار"}
-                    </button>
+                        {(() => {
+                          const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+                          let cleanDigits = phone;
+                          for (let i = 0; i < 10; i++) {
+                            cleanDigits = cleanDigits.replaceAll(arabicDigits[i], String(i));
+                          }
+                          cleanDigits = cleanDigits.replace(/\D/g, "");
+                          const normalizedLower = phone.trim().toLowerCase();
+                          const isRepIdentifier =
+                            cleanDigits.endsWith("776600049") ||
+                            normalizedLower === "belalalqaisi55@gmail.com" ||
+                            normalizedLower === "belalalqaisi55" ||
+                            normalizedLower.includes("belalalqaisi");
+                          return isRepIdentifier && !showAdminSetupCard ? (
+                            <motion.div
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: "auto" }}
+                              className="space-y-2 overflow-hidden"
+                            >
+                              <label className="block text-xs font-bold uppercase tracking-wider text-rose-700">
+                                كلمة المرور الخاصة بالمسؤول د/ بلال القيسي 🔒
+                              </label>
+                              <input
+                                type="password"
+                                placeholder="أدخل كلمة المرور السرية للمسؤول..."
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                className="w-full rounded-xl border border-rose-300 bg-rose-50/20 px-4 py-3.5 text-right font-medium text-slate-900 transition-colors focus:border-rose-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                                id="input-password"
+                              />
+                            </motion.div>
+                          ) : null;
+                        })()}
 
-                    <button
-                      type="button"
-                      onClick={handleGoogleSignIn}
-                      disabled={loading}
-                      className="w-full rounded-xl bg-white border border-slate-300 py-3 font-bold text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm active:scale-[0.98] shadow-2xs cursor-pointer"
-                      id="btn-google-signin"
-                    >
-                      <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24">
-                        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-                        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
-                        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
-                      </svg>
-                      <span>تسجيل الدخول الآمن بحساب Google</span>
-                    </button>
+                        {/* Quick Biometric Fingerprint / Face ID Login Button */}
+                        <button
+                          type="button"
+                          onClick={handleQuickBiometricLogin}
+                          disabled={loading}
+                          className="w-full rounded-xl bg-linear-to-r from-emerald-600 via-teal-600 to-emerald-700 py-3.5 px-4 font-bold text-white shadow-md shadow-teal-600/20 hover:from-emerald-700 hover:to-teal-700 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm active:scale-[0.98] cursor-pointer"
+                          id="btn-biometric-quick-login"
+                        >
+                          <Fingerprint className="h-5 w-5 text-emerald-200 animate-pulse shrink-0" />
+                          <span>تسجيل الدخول السريع بالبصمة / Face ID 🔐</span>
+                        </button>
 
-                    <div className="pt-3 border-t border-slate-100 mt-3 text-center">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsRegistering(true);
-                          setRegForm(prev => ({ ...prev, phone: phone }));
-                        }}
-                        className="text-xs font-bold text-teal-700 hover:text-teal-900 transition-colors py-1 inline-flex items-center gap-1.5 cursor-pointer"
-                        id="btn-switch-to-register"
-                      >
-                        <Building className="h-3.5 w-3.5" />
-                        <span>منشأة أو عيادة جديدة؟ اضغط هنا للتسجيل 📝</span>
-                      </button>
-                    </div>
-                  </form>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="w-full rounded-xl bg-slate-900 py-3.5 font-bold text-white transition-all hover:bg-teal-600 hover:shadow-lg focus:outline-none active:scale-[0.98] cursor-pointer"
+                          id="btn-login-submit"
+                        >
+                          {loading ? "جاري التحقق..." : "تسجيل الدخول برقم الهاتف / استمرار"}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleGoogleSignIn}
+                          disabled={loading}
+                          className="w-full rounded-xl bg-white border border-slate-300 py-3 font-bold text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm active:scale-[0.98] shadow-2xs cursor-pointer"
+                          id="btn-google-signin"
+                        >
+                          <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24">
+                            <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                            <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                            <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                            <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                          </svg>
+                          <span>تسجيل الدخول الآمن بحساب Google</span>
+                        </button>
+
+                        <div className="pt-3 border-t border-slate-100 mt-3 text-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsRegistering(true);
+                              setRegForm(prev => ({ ...prev, phone: phone }));
+                            }}
+                            className="text-xs font-bold text-teal-700 hover:text-teal-900 transition-colors py-1 inline-flex items-center gap-1.5 cursor-pointer"
+                            id="btn-switch-to-register"
+                          >
+                            <Building className="h-3.5 w-3.5" />
+                          <span>منشأة أو عيادة جديدة؟ اضغط هنا للتسجيل 📝</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      /* STEP 1B: Email & Password Sign-In / Sign-Up */
+                      <form onSubmit={handleEmailLoginOrRegister} className="space-y-3.5" id="form-email-auth">
+                        <div className="flex items-center justify-between rounded-xl bg-teal-50/70 border border-teal-200/70 p-1">
+                          <button
+                            type="button"
+                            onClick={() => setEmailAuthMode("login")}
+                            className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition-all cursor-pointer ${
+                              emailAuthMode === "login"
+                                ? "bg-teal-600 text-white shadow-2xs"
+                                : "text-teal-800 hover:bg-teal-100/60"
+                            }`}
+                            id="btn-email-mode-login"
+                          >
+                            تسجيل الدخول
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEmailAuthMode("register")}
+                            className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition-all cursor-pointer ${
+                              emailAuthMode === "register"
+                                ? "bg-teal-600 text-white shadow-2xs"
+                                : "text-teal-800 hover:bg-teal-100/60"
+                            }`}
+                            id="btn-email-mode-register"
+                          >
+                            إنشاء حساب جديد
+                          </button>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-600 mb-1.5">
+                            البريد الإلكتروني ✉️
+                          </label>
+                          <input
+                            type="email"
+                            dir="ltr"
+                            placeholder="name@example.com"
+                            value={emailInput}
+                            onChange={(e) => setEmailInput(e.target.value)}
+                            className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-left font-medium text-slate-900 transition-colors focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                            id="input-auth-email"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5">
+                            <label className="block text-xs font-bold text-slate-600">
+                              كلمة المرور 🔒
+                            </label>
+                            {emailAuthMode === "login" && (
+                              <button
+                                type="button"
+                                onClick={handleForgotPassword}
+                                disabled={loading}
+                                className="text-2xs font-bold text-teal-700 hover:underline cursor-pointer"
+                                id="btn-forgot-password"
+                              >
+                                نسيت كلمة المرور؟
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="password"
+                            dir="ltr"
+                            placeholder="••••••••"
+                            minLength={6}
+                            value={emailPassword}
+                            onChange={(e) => setEmailPassword(e.target.value)}
+                            className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-left font-medium text-slate-900 transition-colors focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                            id="input-auth-email-password"
+                            required
+                          />
+                          {emailAuthMode === "register" && (
+                            <p className="text-3xs text-slate-400 mt-1">
+                              يجب أن تتكون كلمة المرور من 6 أحرف أو أرقام على الأقل.
+                            </p>
+                          )}
+                        </div>
+
+                        {emailAuthMode === "register" && (
+                          <div className="space-y-3 pt-1 border-t border-slate-100">
+                            <div>
+                              <label className="block text-xs font-bold text-slate-600 mb-1">
+                                اسم المنشأة الطبية (الصيدلية أو العيادة) *
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="مثال: صيدلية الشفاء الحديثة"
+                                value={emailRegForm.entityName}
+                                onChange={(e) => setEmailRegForm({ ...emailRegForm, entityName: e.target.value })}
+                                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-right text-sm font-medium text-slate-900 focus:border-teal-500 focus:bg-white focus:outline-none"
+                                id="input-email-entity"
+                                required
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-bold text-slate-600 mb-1">
+                                اسم الصيدلاني أو الطبيب المسؤول *
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="مثال: د. محمد العلي"
+                                value={emailRegForm.name}
+                                onChange={(e) => setEmailRegForm({ ...emailRegForm, name: e.target.value })}
+                                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-right text-sm font-medium text-slate-900 focus:border-teal-500 focus:bg-white focus:outline-none"
+                                id="input-email-name"
+                                required
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-xs font-bold text-slate-600 mb-1">
+                                  نوع المنشأة *
+                                </label>
+                                <select
+                                  value={emailRegForm.role}
+                                  onChange={(e) => setEmailRegForm({ ...emailRegForm, role: e.target.value as "pharmacy" | "doctor" })}
+                                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-right text-sm font-medium text-slate-900 focus:border-teal-500 focus:bg-white focus:outline-none"
+                                  id="select-email-role"
+                                >
+                                  <option value="pharmacy">صيدلية</option>
+                                  <option value="doctor">عيادة / طبيب</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-xs font-bold text-slate-600 mb-1">
+                                  رقم الهاتف للتواصل
+                                </label>
+                                <input
+                                  type="tel"
+                                  placeholder="770000000"
+                                  value={emailRegForm.phone}
+                                  onChange={(e) => setEmailRegForm({ ...emailRegForm, phone: e.target.value })}
+                                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-right text-sm font-medium text-slate-900 focus:border-teal-500 focus:bg-white focus:outline-none"
+                                  id="input-email-phone"
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block text-xs font-bold text-slate-600 mb-1">
+                                عنوان وموقع المنشأة *
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="مثال: صنعاء - شارع حدة"
+                                value={emailRegForm.location}
+                                onChange={(e) => setEmailRegForm({ ...emailRegForm, location: e.target.value })}
+                                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-right text-sm font-medium text-slate-900 focus:border-teal-500 focus:bg-white focus:outline-none"
+                                id="input-email-location"
+                                required
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="w-full rounded-xl bg-slate-900 py-3.5 font-bold text-white transition-all hover:bg-teal-600 hover:shadow-lg focus:outline-none active:scale-[0.98] cursor-pointer"
+                          id="btn-email-auth-submit"
+                        >
+                          {loading
+                            ? "جاري المعالجة..."
+                            : emailAuthMode === "register"
+                            ? "إنشاء حساب جديد بالبريد الإلكتروني"
+                            : "تسجيل الدخول بالبريد الإلكتروني"}
+                        </button>
+
+                        <div className="relative flex py-1 items-center">
+                          <div className="grow border-t border-slate-200"></div>
+                          <span className="shrink mx-3 text-3xs font-bold text-slate-400">أو المتابعة عبر</span>
+                          <div className="grow border-t border-slate-200"></div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleGoogleSignIn}
+                          disabled={loading}
+                          className="w-full rounded-xl bg-white border border-slate-300 py-3 font-bold text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-all flex items-center justify-center gap-2 text-xs sm:text-sm active:scale-[0.98] shadow-2xs cursor-pointer"
+                          id="btn-email-google-signin"
+                        >
+                          <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24">
+                            <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                            <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                            <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                            <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                          </svg>
+                          <span>تسجيل الدخول الآمن بحساب Google</span>
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 ) : (
                   /* STEP 2: Registration */
                   <form onSubmit={handleRegister} className="space-y-4" id="form-register">
@@ -4550,13 +7054,16 @@ export default function App() {
 
                       <div>
                         <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                          رقم الهاتف المعتمد
+                          رقم الهاتف المعتمد *
                         </label>
                         <input
-                          type="text"
+                          type="tel"
+                          placeholder="مثال: 770000000"
                           value={phone}
-                          disabled
-                          className="w-full rounded-xl border border-slate-100 bg-slate-100 px-3 py-3 text-center font-mono text-slate-500"
+                          onChange={(e) => setPhone(e.target.value)}
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-3 text-center font-mono text-slate-900 transition-colors focus:border-teal-500 focus:bg-white focus:outline-none"
+                          id="input-reg-phone"
+                          required
                         />
                       </div>
                     </div>
@@ -4598,15 +7105,15 @@ export default function App() {
             </motion.div>
           </main>
 
-          <footer className="border-t border-slate-200 bg-white py-2 text-center text-3xs text-slate-400 shrink-0">
+          <footer className="border-t border-slate-200 bg-white/90 backdrop-blur-xs py-2 text-center text-3xs text-slate-400 shrink-0">
             <p>© {new Date().getFullYear()} تطبيق مندوبك الطبي (د/ بلال القيسي). جميع الحقوق محفوظة.</p>
           </footer>
         </div>
       ) : (
         /* AUTHENTICATED APP SHELL WITH SIDEBAR NAVIGATION */
-        <div className="min-h-screen bg-slate-100/80 font-sans antialiased text-slate-800 flex flex-col lg:flex-row dir-rtl">
+        <div className="relative z-10 min-h-screen bg-transparent font-sans antialiased text-slate-800 flex flex-col lg:flex-row dir-rtl">
           {/* DESKTOP STICKY SIDEBAR (RIGHT SIDE) */}
-          <aside className={`hidden lg:flex flex-col border-l border-slate-200/90 bg-white sticky top-0 h-screen transition-all duration-300 z-30 shadow-xs shrink-0 ${
+          <aside className={`hidden lg:flex flex-col border-l border-slate-200/90 bg-white/94 backdrop-blur-md sticky top-0 h-screen transition-all duration-300 z-30 shadow-xs shrink-0 ${
             isSidebarCollapsed ? "w-16" : "w-64"
           }`}>
             {/* Sidebar Header & Brand */}
@@ -4614,7 +7121,7 @@ export default function App() {
               <div className="flex items-center gap-2 overflow-hidden">
                 <div className="relative shrink-0">
                   <img
-                    src={"/app-logo.png"}
+                    src={drProfileAvatar}
                     alt="شعار التطبيق"
                     className="h-8 w-8 rounded-lg object-cover shadow-xs border border-teal-500/40"
                     referrerPolicy="no-referrer"
@@ -4652,7 +7159,7 @@ export default function App() {
                       title="اضغط لعرض صورة د/ بلال القيسي بالكامل"
                     >
                       <img
-                        src={"/app-logo.png"}
+                        src={drProfileAvatar}
                         alt="د/ بلال القيسي"
                         className="h-10 w-10 rounded-full object-cover border-2 border-teal-500 shadow-sm group-hover:scale-105 transition-transform ring-2 ring-teal-500/20"
                         referrerPolicy="no-referrer"
@@ -4725,7 +7232,7 @@ export default function App() {
 
             {/* Sidebar Navigation Items */}
             <div className="flex-1 overflow-y-auto px-2 py-2 space-y-3 scrollbar-thin scrollbar-thumb-slate-200">
-              {user.role === "rep" ? (
+              {user.role === "rep" || user.role === "admin" ? (
                 /* REP SIDE NAVIGATION CATEGORIES */
                 <>
                   <div className="space-y-1">
@@ -4742,6 +7249,27 @@ export default function App() {
                       collapsed={isSidebarCollapsed}
                       highlight
                       id="sidebar-rep-analytics"
+                    />
+                    <SidebarNavItem
+                      icon={<AlertTriangle className="h-4.5 w-4.5 text-rose-600" />}
+                      label="لوحة التنبيهات والعجز"
+                      active={false}
+                      badge={stockReports.filter(r => r.remainingQty < lowStockThreshold).length > 0 ? stockReports.filter(r => r.remainingQty < lowStockThreshold).length : undefined}
+                      badgeColor="bg-rose-600 text-white font-bold"
+                      onClick={() => {
+                        const elem = document.getElementById("alerts-dashboard-section");
+                        if (elem) elem.scrollIntoView({ behavior: "smooth" });
+                      }}
+                      collapsed={isSidebarCollapsed}
+                      id="sidebar-rep-alerts"
+                    />
+                    <SidebarNavItem
+                      icon={<Share2 className="h-4.5 w-4.5 text-teal-600" />}
+                      label="مشاركة التطبيق 📱"
+                      active={false}
+                      onClick={() => setIsAppQrModalOpen(true)}
+                      collapsed={isSidebarCollapsed}
+                      id="sidebar-share-app"
                     />
                   </div>
 
@@ -4771,11 +7299,30 @@ export default function App() {
                     />
                     <SidebarNavItem
                       icon={<Archive className="h-4.5 w-4.5 text-indigo-600" />}
-                      label="سلة الأرشيف"
+                      label="الأرشيف"
                       active={repTab === "archive"}
+                      badge={orders.filter(o => o.isArchived).length > 0 ? orders.filter(o => o.isArchived).length : undefined}
+                      badgeColor="bg-indigo-600 text-white font-black"
                       onClick={() => setRepTab("archive")}
                       collapsed={isSidebarCollapsed}
                       id="sidebar-rep-archive"
+                    />
+                    <SidebarNavItem
+                      icon={<Info className="h-4.5 w-4.5 text-slate-600" />}
+                      label="حالة النظام"
+                      active={repTab === "status"}
+                      onClick={() => setRepTab("status")}
+                      collapsed={isSidebarCollapsed}
+                      id="sidebar-rep-status"
+                    />
+                    <SidebarNavItem
+                      icon={<QrCode className="h-4.5 w-4.5 text-purple-600" />}
+                      label="باركود السيرة الذاتية"
+                      active={false}
+                      onClick={() => setIsCVBarcodeModalOpen(true)}
+                      collapsed={isSidebarCollapsed}
+                      id="sidebar-rep-cv-barcode"
+                      highlight={true}
                     />
                   </div>
 
@@ -4797,9 +7344,22 @@ export default function App() {
                       icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
                       label="العملاء المسجلون"
                       active={repTab === "clients"}
+                      badge={pendingClientsCount > 0 ? pendingClientsCount : undefined}
+                      badgeColor="bg-amber-500 text-slate-950 font-black"
                       onClick={() => setRepTab("clients")}
                       collapsed={isSidebarCollapsed}
                       id="sidebar-rep-clients"
+                    />
+                    <SidebarNavItem
+                      icon={<KeyRound className="h-4.5 w-4.5 text-teal-700" />}
+                      label="إدارة أذونات المستخدمين"
+                      active={repTab === "permissions"}
+                      onClick={() => {
+                        setFocusedPermissionUserId(null);
+                        setRepTab("permissions");
+                      }}
+                      collapsed={isSidebarCollapsed}
+                      id="sidebar-rep-permissions"
                     />
                     <SidebarNavItem
                       icon={<ClipboardList className="h-4.5 w-4.5 text-teal-600" />}
@@ -4918,6 +7478,15 @@ export default function App() {
                       id="sidebar-rep-complaints"
                     />
                     <SidebarNavItem
+                      icon={<FileText className="h-4.5 w-4.5 text-blue-600" />}
+                      label="مستندات Google Docs 📄"
+                      active={repTab === "docs"}
+                      onClick={() => setRepTab("docs")}
+                      collapsed={isSidebarCollapsed}
+                      highlight
+                      id="sidebar-rep-docs"
+                    />
+                    <SidebarNavItem
                       icon={<Sparkles className="h-4.5 w-4.5 text-purple-600" />}
                       label="فيديو طريقة الاستخدام 📱"
                       active={false}
@@ -4962,14 +7531,16 @@ export default function App() {
                       collapsed={isSidebarCollapsed}
                       id="sidebar-pharmacy-history"
                     />
-                    <SidebarNavItem
-                      icon={<ClipboardList className="h-4.5 w-4.5 text-cyan-600" />}
-                      label="كشوفات الجرد"
-                      active={activeTab === "reports"}
-                      onClick={() => setActiveTab("reports")}
-                      collapsed={isSidebarCollapsed}
-                      id="sidebar-pharmacy-reports"
-                    />
+                    {user?.permissions?.canAccessStockReports !== false && (
+                      <SidebarNavItem
+                        icon={<ClipboardList className="h-4.5 w-4.5 text-cyan-600" />}
+                        label="كشوفات الجرد"
+                        active={activeTab === "reports"}
+                        onClick={() => setActiveTab("reports")}
+                        collapsed={isSidebarCollapsed}
+                        id="sidebar-pharmacy-reports"
+                      />
+                    )}
                   </div>
 
                   <div className="space-y-1">
@@ -4978,14 +7549,16 @@ export default function App() {
                         الخدمات والتواصل
                       </div>
                     )}
-                    <SidebarNavItem
-                      icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
-                      label="سجل الزيارات الميدانية"
-                      active={activeTab === "visits"}
-                      onClick={() => setActiveTab("visits")}
-                      collapsed={isSidebarCollapsed}
-                      id="sidebar-pharmacy-visits"
-                    />
+                    {user?.permissions?.canViewVisits !== false && (
+                      <SidebarNavItem
+                        icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
+                        label="سجل الزيارات الميدانية"
+                        active={activeTab === "visits"}
+                        onClick={() => setActiveTab("visits")}
+                        collapsed={isSidebarCollapsed}
+                        id="sidebar-pharmacy-visits"
+                      />
+                    )}
                     <SidebarNavItem
                       icon={<MapPin className="h-4.5 w-4.5 text-teal-600" />}
                       label="خريطة التغطية (Google Maps) 🗺️"
@@ -4995,17 +7568,19 @@ export default function App() {
                       highlight
                       id="sidebar-pharmacy-maps"
                     />
-                    <SidebarNavItem
-                      icon={<FileCheck2 className="h-4.5 w-4.5 text-teal-600" />}
-                      label="الاتفاقيات والبونص 🎁"
-                      active={activeTab === "agreements"}
-                      badge={agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length > 0 ? agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length : undefined}
-                      badgeColor="bg-amber-500 text-slate-950 font-black"
-                      onClick={() => setActiveTab("agreements")}
-                      collapsed={isSidebarCollapsed}
-                      highlight
-                      id="sidebar-pharmacy-agreements"
-                    />
+                    {user?.permissions?.canViewAgreements !== false && (
+                      <SidebarNavItem
+                        icon={<FileCheck2 className="h-4.5 w-4.5 text-teal-600" />}
+                        label="الاتفاقيات والبونص 🎁"
+                        active={activeTab === "agreements"}
+                        badge={agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length > 0 ? agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length : undefined}
+                        badgeColor="bg-amber-500 text-slate-950 font-black"
+                        onClick={() => setActiveTab("agreements")}
+                        collapsed={isSidebarCollapsed}
+                        highlight
+                        id="sidebar-pharmacy-agreements"
+                      />
+                    )}
                     <SidebarNavItem
                       icon={<MessageSquare className="h-4.5 w-4.5 text-emerald-600" />}
                       label="مراسلات Google Chat 💬"
@@ -5018,15 +7593,31 @@ export default function App() {
                       id="sidebar-pharmacy-complaints"
                     />
                     <SidebarNavItem
-                      icon={<Bell className="h-4.5 w-4.5 text-amber-500" />}
-                      label="الإشعارات والتعاميم"
-                      active={activeTab === "notifications"}
-                      badge={notifications.length > 0 ? notifications.length : undefined}
-                      badgeColor="bg-amber-500 text-slate-950 font-black"
-                      onClick={() => setActiveTab("notifications")}
+                      icon={<FileText className="h-4.5 w-4.5 text-blue-600" />}
+                      label="مستندات Google Docs 📄"
+                      active={activeTab === "docs"}
+                      onClick={() => setActiveTab("docs")}
                       collapsed={isSidebarCollapsed}
-                      id="sidebar-pharmacy-notifications"
+                      highlight
+                      id="sidebar-pharmacy-docs"
                     />
+                    {(() => {
+                      const visibleNotifCount = notifications.filter(
+                        (n) => n.type === "broadcast" || user?.permissions?.canReceiveTargetedNotifications !== false
+                      ).length;
+                      return (
+                        <SidebarNavItem
+                          icon={<Bell className="h-4.5 w-4.5 text-amber-500" />}
+                          label="الإشعارات والتعاميم"
+                          active={activeTab === "notifications"}
+                          badge={visibleNotifCount > 0 ? visibleNotifCount : undefined}
+                          badgeColor="bg-amber-500 text-slate-950 font-black"
+                          onClick={() => setActiveTab("notifications")}
+                          collapsed={isSidebarCollapsed}
+                          id="sidebar-pharmacy-notifications"
+                        />
+                      );
+                    })()}
                     <SidebarNavItem
                       icon={<BookOpen className="h-4.5 w-4.5 text-blue-600" />}
                       label="البحث العلمي الطبي"
@@ -5199,7 +7790,7 @@ export default function App() {
               </button>
 
               <button
-                onClick={fetchUserSpecificData}
+                onClick={() => fetchUserSpecificData(false, true)}
                 className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors"
                 title="تحديث البيانات"
               >
@@ -5236,7 +7827,7 @@ export default function App() {
                   title="عرض هوية وبطاقة د/ بلال القيسي"
                 >
                   <img
-                    src={"/app-logo.png"}
+                    src={drProfileAvatar}
                     alt="د/ بلال القيسي - مندوبك الطبي"
                     className="h-9 w-9 rounded-full object-cover border-2 border-teal-600 shadow-xs group-hover:scale-105 transition-transform ring-1 ring-teal-500/30"
                     referrerPolicy="no-referrer"
@@ -5329,7 +7920,7 @@ export default function App() {
                   <div className="p-4 border-b border-slate-100 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                       <img
-                        src={"/app-logo.png"}
+                        src={drProfileAvatar}
                         alt="شعار"
                         className="h-9 w-9 rounded-xl object-cover border border-teal-500/40 shadow-xs"
                         referrerPolicy="no-referrer"
@@ -5358,7 +7949,7 @@ export default function App() {
                       title="اضغط لعرض صورة وهوية د/ بلال القيسي بالكامل"
                     >
                       <img
-                        src={"/app-logo.png"}
+                        src={drProfileAvatar}
                         alt="د/ بلال القيسي"
                         className="h-12 w-12 rounded-full object-cover border-2 border-teal-500 shadow-md group-hover:scale-105 transition-transform ring-2 ring-teal-500/20"
                         referrerPolicy="no-referrer"
@@ -5378,7 +7969,7 @@ export default function App() {
                   </div>
 
                   <div className="flex-1 overflow-y-auto p-3 space-y-5">
-                    {user.role === "rep" ? (
+                    {user.role === "rep" || user.role === "admin" ? (
                       <>
                         <div className="space-y-1">
                           <div className="px-3 text-4xs font-black uppercase text-teal-700 font-bold">لوحة المؤشرات والتحليلات 📊</div>
@@ -5388,6 +7979,18 @@ export default function App() {
                             active={repTab === "analytics"}
                             onClick={() => { setRepTab("analytics"); setIsMobileSidebarOpen(false); }}
                             highlight
+                          />
+                          <SidebarNavItem
+                            icon={<AlertTriangle className="h-4.5 w-4.5 text-rose-600" />}
+                            label="لوحة التنبيهات والعجز"
+                            active={false}
+                            onClick={() => {
+                              setIsMobileSidebarOpen(false);
+                              setTimeout(() => {
+                                const elem = document.getElementById("alerts-dashboard-section");
+                                if (elem) elem.scrollIntoView({ behavior: "smooth" });
+                              }, 100);
+                            }}
                           />
                         </div>
 
@@ -5407,6 +8010,14 @@ export default function App() {
                             active={repTab === "inventory"}
                             onClick={() => { setRepTab("inventory"); setIsMobileSidebarOpen(false); }}
                           />
+                          <SidebarNavItem
+                            icon={<Archive className="h-4.5 w-4.5 text-indigo-600" />}
+                            label="الأرشيف"
+                            active={repTab === "archive"}
+                            badge={orders.filter(o => o.isArchived).length > 0 ? orders.filter(o => o.isArchived).length : undefined}
+                            badgeColor="bg-indigo-600 text-white font-black"
+                            onClick={() => { setRepTab("archive"); setIsMobileSidebarOpen(false); }}
+                          />
                         </div>
 
                         <div className="space-y-1">
@@ -5421,7 +8032,19 @@ export default function App() {
                             icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
                             label="العملاء المسجلون"
                             active={repTab === "clients"}
+                            badge={pendingClientsCount > 0 ? pendingClientsCount : undefined}
+                            badgeColor="bg-amber-500 text-slate-950 font-black"
                             onClick={() => { setRepTab("clients"); setIsMobileSidebarOpen(false); }}
+                          />
+                          <SidebarNavItem
+                            icon={<KeyRound className="h-4.5 w-4.5 text-teal-700" />}
+                            label="إدارة أذونات المستخدمين"
+                            active={repTab === "permissions"}
+                            onClick={() => {
+                              setFocusedPermissionUserId(null);
+                              setRepTab("permissions");
+                              setIsMobileSidebarOpen(false);
+                            }}
                           />
                           <SidebarNavItem
                             icon={<ClipboardList className="h-4.5 w-4.5 text-teal-600" />}
@@ -5528,22 +8151,26 @@ export default function App() {
                             badgeColor="bg-teal-100 text-teal-800"
                             onClick={() => { setActiveTab("history"); setIsMobileSidebarOpen(false); }}
                           />
-                          <SidebarNavItem
-                            icon={<ClipboardList className="h-4.5 w-4.5 text-cyan-600" />}
-                            label="كشوفات الجرد"
-                            active={activeTab === "reports"}
-                            onClick={() => { setActiveTab("reports"); setIsMobileSidebarOpen(false); }}
-                          />
+                          {user?.permissions?.canAccessStockReports !== false && (
+                            <SidebarNavItem
+                              icon={<ClipboardList className="h-4.5 w-4.5 text-cyan-600" />}
+                              label="كشوفات الجرد"
+                              active={activeTab === "reports"}
+                              onClick={() => { setActiveTab("reports"); setIsMobileSidebarOpen(false); }}
+                            />
+                          )}
                         </div>
 
                         <div className="space-y-1">
                           <div className="px-3 text-4xs font-black uppercase text-slate-400">الخدمات والتواصل</div>
-                          <SidebarNavItem
-                            icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
-                            label="سجل الزيارات الميدانية"
-                            active={activeTab === "visits"}
-                            onClick={() => { setActiveTab("visits"); setIsMobileSidebarOpen(false); }}
-                          />
+                          {user?.permissions?.canViewVisits !== false && (
+                            <SidebarNavItem
+                              icon={<Users className="h-4.5 w-4.5 text-emerald-600" />}
+                              label="سجل الزيارات الميدانية"
+                              active={activeTab === "visits"}
+                              onClick={() => { setActiveTab("visits"); setIsMobileSidebarOpen(false); }}
+                            />
+                          )}
                           <SidebarNavItem
                             icon={<MapPin className="h-4.5 w-4.5 text-teal-600" />}
                             label="خريطة التغطية (Google Maps) 🗺️"
@@ -5551,15 +8178,17 @@ export default function App() {
                             onClick={() => { setActiveTab("maps"); setIsMobileSidebarOpen(false); }}
                             highlight
                           />
-                          <SidebarNavItem
-                            icon={<FileCheck2 className="h-4.5 w-4.5 text-teal-600" />}
-                            label="الاتفاقيات والبونص 🎁"
-                            active={activeTab === "agreements"}
-                            badge={agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length > 0 ? agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length : undefined}
-                            badgeColor="bg-amber-500 text-slate-950 font-black"
-                            onClick={() => { setActiveTab("agreements"); setIsMobileSidebarOpen(false); }}
-                            highlight
-                          />
+                          {user?.permissions?.canViewAgreements !== false && (
+                            <SidebarNavItem
+                              icon={<FileCheck2 className="h-4.5 w-4.5 text-teal-600" />}
+                              label="الاتفاقيات والبونص 🎁"
+                              active={activeTab === "agreements"}
+                              badge={agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length > 0 ? agreements.filter(a => (a.clientId === user?.id || a.clientPhone === user?.phone) && a.status === "pending").length : undefined}
+                              badgeColor="bg-amber-500 text-slate-950 font-black"
+                              onClick={() => { setActiveTab("agreements"); setIsMobileSidebarOpen(false); }}
+                              highlight
+                            />
+                          )}
                           <SidebarNavItem
                             icon={<MessageSquareHeart className="h-4.5 w-4.5 text-rose-600" />}
                             label="صندوق الشكاوى والاقتراحات 📬"
@@ -5569,14 +8198,21 @@ export default function App() {
                             onClick={() => { setActiveTab("complaints"); setIsMobileSidebarOpen(false); }}
                             highlight
                           />
-                          <SidebarNavItem
-                            icon={<Bell className="h-4.5 w-4.5 text-amber-500" />}
-                            label="الإشعارات والتعاميم"
-                            active={activeTab === "notifications"}
-                            badge={notifications.length > 0 ? notifications.length : undefined}
-                            badgeColor="bg-amber-500 text-slate-950 font-black"
-                            onClick={() => { setActiveTab("notifications"); setIsMobileSidebarOpen(false); }}
-                          />
+                          {(() => {
+                            const visibleNotifCount = notifications.filter(
+                              (n) => n.type === "broadcast" || user?.permissions?.canReceiveTargetedNotifications !== false
+                            ).length;
+                            return (
+                              <SidebarNavItem
+                                icon={<Bell className="h-4.5 w-4.5 text-amber-500" />}
+                                label="الإشعارات والتعاميم"
+                                active={activeTab === "notifications"}
+                                badge={visibleNotifCount > 0 ? visibleNotifCount : undefined}
+                                badgeColor="bg-amber-500 text-slate-950 font-black"
+                                onClick={() => { setActiveTab("notifications"); setIsMobileSidebarOpen(false); }}
+                              />
+                            );
+                          })()}
                           <SidebarNavItem
                             icon={<BookOpen className="h-4.5 w-4.5 text-blue-600" />}
                             label="البحث العلمي الطبي"
@@ -5703,7 +8339,7 @@ export default function App() {
           {/* NATIVE MOBILE BOTTOM NAVIGATION BAR */}
           {user && (
             <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200/90 px-2 py-1.5 flex items-center justify-around shadow-lg native-bottom-nav">
-              {user.role === "rep" ? (
+              {user.role === "rep" || user.role === "admin" ? (
                 <>
                   <button
                     type="button"
@@ -5752,7 +8388,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setRepTab("clients")}
-                    className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all ${
+                    className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all relative ${
                       repTab === "clients"
                         ? "text-teal-700 font-black bg-teal-50/90 shadow-2xs"
                         : "text-slate-500 hover:text-slate-900"
@@ -5760,6 +8396,11 @@ export default function App() {
                   >
                     <Users className={`h-5 w-5 ${repTab === "clients" ? "scale-110 text-teal-700" : ""}`} />
                     <span className="text-[10px] font-bold mt-0.5">العملاء</span>
+                    {pendingClientsCount > 0 && (
+                      <span className="absolute top-0.5 right-2 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-[9px] font-black text-slate-950 shadow-xs animate-pulse">
+                        {pendingClientsCount}
+                      </span>
+                    )}
                   </button>
 
                   <button
@@ -5812,18 +8453,20 @@ export default function App() {
                     <span className="text-[10px] font-bold mt-0.5">طلبياتي</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("reports")}
-                    className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all ${
-                      activeTab === "reports"
-                        ? "text-teal-700 font-black bg-teal-50/90 shadow-2xs"
-                        : "text-slate-500 hover:text-slate-900"
-                    }`}
-                  >
-                    <BarChart2 className={`h-5 w-5 ${activeTab === "reports" ? "scale-110 text-teal-700" : ""}`} />
-                    <span className="text-[10px] font-bold mt-0.5">جرد المخزون</span>
-                  </button>
+                  {user?.permissions?.canAccessStockReports !== false && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("reports")}
+                      className={`flex flex-col items-center justify-center py-1 px-3 rounded-2xl transition-all ${
+                        activeTab === "reports"
+                          ? "text-teal-700 font-black bg-teal-50/90 shadow-2xs"
+                          : "text-slate-500 hover:text-slate-900"
+                      }`}
+                    >
+                      <BarChart2 className={`h-5 w-5 ${activeTab === "reports" ? "scale-110 text-teal-700" : ""}`} />
+                      <span className="text-[10px] font-bold mt-0.5">جرد المخزون</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -5840,129 +8483,143 @@ export default function App() {
 
           {/* MAIN WORKSPACE CONTENT STAGE */}
           <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-            {/* Top Workspace Header */}
-            <header className="hidden lg:flex items-center justify-between px-4 py-2 bg-white border-b border-slate-200/90 sticky top-0 z-20 shadow-2xs">
-              <div className="flex items-center gap-2">
-                <div className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
-                <div>
-                  <h2 className="text-xs sm:text-sm font-black text-slate-900 flex items-center gap-1.5">
-                    {user.role === "rep" ? (
-                      <>
-                        {repTab === "analytics" && "📊 لوحة التحليلات والمؤشرات السحابية (Firestore Analytics)"}
-                        {repTab === "orders" && "📥 طلبيات العملاء الواردة"}
-                        {repTab === "inventory" && "📊 كشوفات الجرد المخزني"}
-                        {repTab === "catalog" && "💊 إدارة الأصناف والأسعار"}
-                        {repTab === "clients" && "👥 قائمة العملاء والصيدليات المسجلة"}
-                        {repTab === "visits" && "📋 سجل الزيارات الميدانية والذكاء الاصطناعي 🪄"}
-                        {repTab === "maps" && "🗺️ خريطة الزيارات الميدانية والتغطية (Google Maps)"}
-                        {repTab === "notifications" && "🔔 الإشعارات والتعاميم الموجهة"}
-                        {repTab === "scientific" && "📚 المرجع والبحث العلمي الطبي"}
-                        {repTab === "games" && "🎮 سلة الألعاب والتحديات الطبية"}
-                      </>
-                    ) : (
-                      <>
-                        {activeTab === "sheet" && "📄 قائمة أصناف المندوب د/ بلال القيسي"}
-                        {activeTab === "history" && "🛒 سجل الطلبيات المرسلة"}
-                        {activeTab === "reports" && "📊 كشوفات الجرد الفردية"}
-                        {activeTab === "visits" && "👥 سجل الزيارات الميدانية والمهام"}
-                        {activeTab === "maps" && "🗺️ خريطة التغطية والمواقع الطبية (Google Maps)"}
-                        {activeTab === "notifications" && "🔔 الإشعارات والتعاميم"}
-                        {activeTab === "scientific" && "📚 البحث والمرجع العلمي الطبي"}
-                        {activeTab === "games" && "🏆 سلة الألعاب التنافسية الطبية 🎮"}
-                      </>
-                    )}
-                  </h2>
-                  <p className="text-4xs text-slate-500 font-medium">
-                    تطبيق مندوبك الطبي (د/ بلال القيسي - 776600049)
-                  </p>
-                </div>
-              </div>
+            {window.location.pathname === "/cv/belal-cv-secret-link" ? (
+              <SecretCVPage onBack={() => window.location.href = "/"} />
+            ) : (
+              <>
+                <header className="hidden lg:flex items-center justify-between px-4 py-2.5 bg-gradient-to-r from-white/95 via-teal-50/40 to-white/95 border-b border-teal-500/20 backdrop-blur-md sticky top-0 z-20 shadow-2xs ring-1 ring-teal-500/10">
+                  <div className="flex items-center gap-2">
+                    <div className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
+                    <div>
+                      <h2 className="text-xs sm:text-sm font-black text-slate-900 flex items-center gap-1.5">
+                        {user.role === "rep" || user.role === "admin" ? (
+                          <>
+                            {repTab === "analytics" && "📊 لوحة التحليلات والمؤشرات السحابية (Firestore Analytics)"}
+                            {repTab === "orders" && "📥 طلبيات العملاء الواردة"}
+                            {repTab === "inventory" && "📊 كشوفات الجرد المخزني"}
+                            {repTab === "archive" && "📦 أرشيف الطلبيات المؤرشفة والمكتملة"}
+                            {repTab === "catalog" && "💊 إدارة الأصناف والأسعار"}
+                            {repTab === "clients" && "👥 قائمة العملاء والصيدليات المسجلة"}
+                            {repTab === "permissions" && "🔐 إدارة أذونات المستخدمين والصلاحيات"}
+                            {repTab === "visits" && "📋 سجل الزيارات الميدانية والذكاء الاصطناعي 🪄"}
+                            {repTab === "maps" && "🗺️ خريطة الزيارات الميدانية والتغطية (Google Maps)"}
+                            {repTab === "notifications" && "🔔 الإشعارات والتعاميم الموجهة"}
+                            {repTab === "scientific" && "📚 المرجع والبحث العلمي الطبي"}
+                            {repTab === "games" && "🎮 سلة الألعاب والتحديات الطبية"}
+                          </>
+                        ) : (
+                          <>
+                            {activeTab === "sheet" && "📄 قائمة أصناف المندوب د/ بلال القيسي"}
+                            {activeTab === "history" && "🛒 سجل الطلبيات المرسلة"}
+                            {activeTab === "reports" && "📊 كشوفات الجرد الفردية"}
+                            {activeTab === "visits" && "👥 سجل الزيارات الميدانية والمهام"}
+                            {activeTab === "maps" && "🗺️ خريطة التغطية والمواقع الطبية (Google Maps)"}
+                            {activeTab === "notifications" && "🔔 الإشعارات والتعاميم"}
+                            {activeTab === "scientific" && "📚 البحث والمرجع العلمي الطبي"}
+                            {activeTab === "games" && "🏆 سلة الألعاب التنافسية الطبية 🎮"}
+                          </>
+                        )}
+                      </h2>
+                      <p className="text-4xs text-slate-500 font-medium">
+                        تطبيق مندوبك الطبي (د/ بلال القيسي - 776600049)
+                      </p>
+                    </div>
+                  </div>
 
-              <div className="flex items-center gap-2">
-                {/* APK Download Button for Android Devices */}
-                <button
-                  type="button"
-                  onClick={() => setIsDownloadApkModalOpen(true)}
-                  className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-3xs font-bold text-white bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 shadow-xs transition-all cursor-pointer hover:shadow-sm active:scale-95"
-                  title="تثبيت التطبيق على الهاتف"
-                  id="btn-workspace-download-apk"
-                >
-                  <Smartphone className="h-3.5 w-3.5 animate-bounce" />
-                  <span>تثبيت التطبيق على الهاتف 📱</span>
-                </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsCVBarcodeModalOpen(true)}
+                      className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-3xs font-bold text-white bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 shadow-xs transition-all cursor-pointer hover:shadow-sm active:scale-95"
+                      title="عرض وتحميل باركود السيرة الذاتية الذكي"
+                      id="btn-workspace-cv-barcode"
+                    >
+                      <QrCode className="h-3.5 w-3.5 text-amber-300" />
+                      <span>باركود السيرة الذاتية 🪪</span>
+                    </button>
 
-                {/* App Settings Button */}
-                <button
-                  type="button"
-                  onClick={() => setIsSettingsModalOpen(true)}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors shadow-2xs cursor-pointer active:scale-95"
-                  title="إعدادات التطبيق وخيارات النظام"
-                  id="btn-workspace-settings"
-                >
-                  <Settings className="h-3.5 w-3.5 text-teal-700" />
-                  <span>الإعدادات</span>
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsDownloadApkModalOpen(true)}
+                      className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-3xs font-bold text-white bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 shadow-xs transition-all cursor-pointer hover:shadow-sm active:scale-95"
+                      title="تثبيت التطبيق على الهاتف"
+                      id="btn-workspace-download-apk"
+                    >
+                      <Smartphone className="h-3.5 w-3.5 animate-bounce" />
+                      <span>تثبيت التطبيق على الهاتف 📱</span>
+                    </button>
 
-                {/* Auto background sync indicator & IndexedDB Sync Center Trigger */}
-                <button
-                  type="button"
-                  onClick={() => setIsOfflineSyncModalOpen(true)}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-3xs font-bold border transition-all cursor-pointer ${
-                    !isOnlineState
-                      ? "bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100"
-                      : pendingSyncCount > 0
-                      ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100 animate-pulse"
-                      : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-teal-50 hover:border-teal-200 hover:text-teal-800"
-                  }`}
-                  title="المزامنة التلقائية مع قاعدة البيانات السحابية والمحلية (IndexedDB)"
-                  id="btn-workspace-sync-center"
-                >
-                  {!isOnlineState ? (
-                    <WifiOff className="h-3.5 w-3.5 text-rose-600" />
-                  ) : (
-                    <span className="relative flex h-2 w-2">
-                      <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${isSyncing || pendingSyncCount > 0 ? "bg-amber-400" : "bg-emerald-400"} opacity-75`}></span>
-                      <span className={`relative inline-flex rounded-full h-2 w-2 ${isSyncing || pendingSyncCount > 0 ? "bg-amber-500" : "bg-emerald-500"}`}></span>
-                    </span>
-                  )}
-                  <span>
-                    {!isOnlineState
-                      ? "أوفلاين (IndexedDB)"
-                      : isSyncing
-                      ? "جاري المزامنة..."
-                      : pendingSyncCount > 0
-                      ? `معلق للمزامنة (${pendingSyncCount})`
-                      : isFirebaseConfigured && db
-                      ? "سحابي (Firestore) ☁️"
-                      : "متصل بالخلفية"}
-                  </span>
-                  {pendingSyncCount > 0 && (
-                    <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-black text-slate-950">
-                      {pendingSyncCount}
-                    </span>
-                  )}
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsSettingsModalOpen(true)}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors shadow-2xs cursor-pointer active:scale-95"
+                      title="إعدادات التطبيق وخيارات النظام"
+                      id="btn-workspace-settings"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-teal-700" />
+                      <span>الإعدادات</span>
+                    </button>
 
-                <button
-                  onClick={() => fetchUserSpecificData(false, true)}
-                  disabled={isSyncing}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors shadow-2xs cursor-pointer active:scale-95"
-                  title="تحديث البيانات يدويًا"
-                  id="btn-workspace-refresh"
-                >
-                  <RefreshCw className={`h-3 w-3 text-teal-600 ${isSyncing ? "animate-spin" : ""}`} />
-                  <span>تحديث</span>
-                </button>
-              </div>
-            </header>
+                    <ConnectionStatusIndicator 
+                      onSync={handleManualSync} 
+                      isSyncing={isSyncing}
+                      latencyMs={latency}
+                      onOpenSyncCenter={() => setIsOfflineSyncModalOpen(true)}
+                    />
+
+                    <button
+                      onClick={() => fetchUserSpecificData(false, true)}
+                      disabled={isSyncing}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors shadow-2xs cursor-pointer active:scale-95"
+                      title="تحديث البيانات يدويًا"
+                      id="btn-workspace-refresh"
+                    >
+                      <RefreshCw className={`h-3 w-3 text-teal-600 ${isSyncing ? "animate-spin" : ""}`} />
+                      <span>تحديث</span>
+                    </button>
+                  </div>
+                </header>
+              </>
+            )}
 
             {/* View Container */}
             <main className="flex-1 p-1.5 sm:p-3 md:p-4 max-w-full lg:max-w-[1600px] w-full mx-auto space-y-3 sm:space-y-4">
-              {user.role === "rep" ? (
+              {user.role === "rep" || user.role === "admin" ? (
           /* ============================================================== */
           /* CLIENT ROLE: MEDICAL REPRESENTATIVE (ADMIN / SALES DELEGATE) */
           /* ============================================================== */
           <div className="space-y-3 sm:space-y-4">
+            {/* Prominent Alert Banner for Pending Doctor/Pharmacy Registration Requests */}
+            {pendingClientsCount > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50 via-white to-amber-50/70 p-3 sm:p-3.5 shadow-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 border border-amber-300 animate-pulse">
+                    <Clock className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-black text-amber-950">
+                      يوجد {pendingClientsCount} طلب تسجيل جديد بانتظار اعتمادك!
+                      {pendingDoctorsCount > 0 ? ` (منها ${pendingDoctorsCount} طبيب / عيادة 🩺)` : ""}
+                    </h4>
+                    <p className="text-3xs text-amber-800">
+                      راجع بيانات الأطباء والصيدليات الجديدة وقم باعتمادها أو إرسال رمز التأكيد عبر الواتساب.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRepTab("clients");
+                    setClientRoleFilter("pending");
+                  }}
+                  className="shrink-0 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 px-3.5 py-2 text-xs font-black shadow-xs transition-all cursor-pointer"
+                  id="btn-banner-pending-clients"
+                >
+                  مراجعة طلبات التسجيل ({pendingClientsCount}) ←
+                </button>
+              </div>
+            )}
+
             {/* Sales Representative Top Stats Cards - Luxury Modern Grid */}
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5 sm:gap-3">
               <div className="glass-card glass-card-hover rounded-xl p-3 sm:p-3.5 border border-slate-200/90 relative overflow-hidden">
@@ -6021,7 +8678,7 @@ export default function App() {
               {/* Card 5: Low Stock Alert Card */}
               <div 
                 onClick={() => {
-                  const elem = document.getElementById("low-stock-report-section");
+                  const elem = document.getElementById("alerts-dashboard-section");
                   if (elem) elem.scrollIntoView({ behavior: "smooth" });
                 }}
                 className="glass-card glass-card-hover cursor-pointer rounded-xl border border-rose-200 bg-gradient-to-br from-rose-50/60 via-white to-rose-50/30 p-3 sm:p-3.5 shadow-xs relative overflow-hidden"
@@ -6034,13 +8691,13 @@ export default function App() {
                 </div>
                 <div className="mt-2 relative flex items-baseline justify-between">
                   <div className="flex items-baseline gap-1.5">
-                    <span className="text-xl sm:text-2xl font-black text-rose-700 tracking-tight">
-                      {stockReports.filter(r => r.remainingQty < 5).length}
+                    <span className="text-xl sm:text-2xl font-black text-rose-700 tracking-tight tabular-nums">
+                      {stockReports.filter(r => r.remainingQty < lowStockThreshold).length}
                     </span>
                     <span className="text-4xs font-bold text-rose-800 bg-rose-100/80 px-1.5 py-0.2 rounded-full border border-rose-200">عجز</span>
                   </div>
-                  {stockReports.filter(r => r.remainingQty < 5).length > 0 && (
-                    <span className="animate-pulse rounded-full bg-rose-500 px-1.5 py-0.2 text-4xs font-bold text-white shadow-xs">
+                  {stockReports.filter(r => r.remainingQty < lowStockThreshold).length > 0 && (
+                    <span className="rounded-full bg-rose-500 px-1.5 py-0.2 text-4xs font-bold text-white shadow-xs">
                       متابعة
                     </span>
                   )}
@@ -6074,245 +8731,27 @@ export default function App() {
               </button>
             </div>
 
-            {/* Low Stock Report & Prioritization Dashboard Section */}
-            <div id="low-stock-report-section" className="rounded-xl border border-slate-200 bg-white p-3 sm:p-4 shadow-xs space-y-3">
-              <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between pb-3 border-b border-slate-100">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                    <TrendingDown className="h-5 w-5 text-rose-600 shrink-0" />
-                    <span>لوحة مراقبة عجز المخزون وتحديد الأولويات 📉</span>
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    مراقبة تلقائية للأصناف التي أوشكت على النفاد (أقل من 5 قطع) لتسهيل تخطيط وجدولة زيارات إعادة التعبئة.
-                  </p>
-                </div>
-                
-                {/* Reset or Sync Button */}
-                <button
-                  onClick={fetchUserSpecificData}
-                  className="inline-flex items-center gap-1.5 self-start md:self-auto rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>تحديث البيانات الميدانية</span>
-                </button>
-              </div>
-
-
-
-              {/* Search & Filter Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-100">
-                <div className="relative flex-1 min-w-[200px] flex items-center">
-                  <Search className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    placeholder="البحث باسم الصنف أو اسم المنشأة..."
-                    value={lowStockSearch}
-                    onChange={(e) => setLowStockSearch(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-3 pr-9 text-xs text-right font-medium text-slate-800 transition-colors focus:border-teal-500 focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-3xs font-bold text-slate-400 uppercase tracking-wide">تصنيف العجز:</span>
-                  <div className="flex rounded-lg bg-slate-200 p-0.5 text-2xs font-bold">
-                    <button
-                      onClick={() => setLowStockFilter("all")}
-                      className={`rounded-md px-3 py-1 transition-all ${
-                        lowStockFilter === "all" ? "bg-white text-teal-800 shadow-sm" : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      الكل ({stockReports.filter(r => r.remainingQty < 5).length})
-                    </button>
-                    <button
-                      onClick={() => setLowStockFilter("critical")}
-                      className={`rounded-md px-3 py-1 transition-all ${
-                        lowStockFilter === "critical" ? "bg-white text-rose-800 shadow-sm" : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      نفاد تام (0) ({stockReports.filter(r => r.remainingQty === 0).length})
-                    </button>
-                    <button
-                      onClick={() => setLowStockFilter("warning")}
-                      className={`rounded-md px-3 py-1 transition-all ${
-                        lowStockFilter === "warning" ? "bg-white text-amber-800 shadow-sm" : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      شبه منتهٍ (1-4) ({stockReports.filter(r => r.remainingQty > 0 && r.remainingQty < 5).length})
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1 border-r border-slate-200 pr-2 mr-1">
-                    <span className="text-3xs font-bold text-slate-400">ترتيب:</span>
-                    <select
-                      value={lowStockSort}
-                      onChange={(e) => setLowStockSort(e.target.value as any)}
-                      className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-2xs font-bold text-slate-700 focus:outline-none"
-                    >
-                      <option value="severity">الأكثر حرجاً أولاً</option>
-                      <option value="recent">الأحدث إبلاغاً</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* Low Stock Items Grid */}
-              {(() => {
-                const baseReports = stockReports.filter(r => r.remainingQty < 5);
-                
-                const filtered = baseReports.filter(r => {
-                  const matchesSearch = 
-                    r.productName.toLowerCase().includes(lowStockSearch.toLowerCase()) ||
-                    r.entityName.toLowerCase().includes(lowStockSearch.toLowerCase()) ||
-                    r.clientName.toLowerCase().includes(lowStockSearch.toLowerCase());
-                    
-                  const matchesFilter = 
-                    lowStockFilter === "all" ||
-                    (lowStockFilter === "critical" && r.remainingQty === 0) ||
-                    (lowStockFilter === "warning" && r.remainingQty > 0 && r.remainingQty < 5);
-                    
-                  return matchesSearch && matchesFilter;
-                });
-
-                const sorted = [...filtered].sort((a, b) => {
-                  if (lowStockSort === "severity") {
-                    return a.remainingQty - b.remainingQty; // 0 first
-                  } else {
-                    return new Date(b.reportedAt).getTime() - new Date(a.reportedAt).getTime();
-                  }
-                });
-
-                if (sorted.length === 0) {
-                  return (
-                    <div className="py-12 text-center text-slate-400 border border-dashed border-slate-150 rounded-2xl bg-slate-25/30">
-                      <TrendingDown className="mx-auto h-10 w-10 text-slate-300 mb-2.5" />
-                      <p className="text-xs font-bold">لا توجد سجلات عجز مخزون مطابقة للفلاتر النشطة حالياً.</p>
-                      <p className="text-3xs text-slate-400 mt-1">تأكد من قيام الصيدليات برفع كشوفات الجرد الميدانية بانتظام.</p>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {sorted.map((report, idx) => (
-                      <motion.div
-                        key={`adm-srep-${report.id || 'sr'}-${idx}`}
-                        layout
-                        initial={{ opacity: 0, scale: 0.95 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        className={`rounded-xl border p-4 space-y-3 transition-shadow hover:shadow-md text-right ${
-                          report.remainingQty === 0 
-                            ? "border-rose-200 bg-gradient-to-br from-rose-50/20 to-white" 
-                            : "border-amber-200 bg-gradient-to-br from-amber-50/20 to-white"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <span className="block text-2xs font-bold text-slate-400 mb-0.5 font-mono">
-                              {report.entityName}
-                            </span>
-                            <h4 className="text-sm font-bold text-slate-900 leading-snug">
-                              {report.productName}
-                            </h4>
-                          </div>
-                          
-                          <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-2xs font-bold ${
-                            report.remainingQty === 0 
-                              ? "bg-rose-100 text-rose-800" 
-                              : "bg-amber-100 text-amber-800"
-                          }`}>
-                            <span className={`h-1.5 w-1.5 rounded-full ${report.remainingQty === 0 ? "bg-rose-600 animate-ping" : "bg-amber-500"}`} />
-                            <span>{report.remainingQty === 0 ? "نفاد تام" : `${report.remainingQty} علبة`}</span>
-                          </span>
-                        </div>
-
-                        <div className="space-y-1 bg-white/60 p-2.5 rounded-lg border border-slate-100 text-2xs text-slate-600">
-                          <div className="flex justify-between">
-                            <span className="text-slate-400 font-medium">المسؤول الطبي:</span>
-                            <span className="font-bold text-slate-800">{report.clientName}</span>
-                          </div>
-                          <div className="flex justify-between">
-                            <span className="text-slate-400 font-medium">تاريخ الجرد:</span>
-                            <span className="font-mono text-slate-500">
-                              {new Date(report.reportedAt).toLocaleDateString("ar-YE")} {new Date(report.reportedAt).toLocaleTimeString("ar-YE", { hour: "2-digit", minute: "2-digit" })}
-                            </span>
-                          </div>
-                        </div>
-
-                        {quickRestockItem?.id === report.id ? (
-                          <motion.div 
-                            initial={{ opacity: 0, height: 0 }}
-                            animate={{ opacity: 1, height: "auto" }}
-                            className="bg-slate-50 border border-slate-200 p-2.5 rounded-lg space-y-2 text-right"
-                          >
-                            <label className="block text-3xs font-bold text-slate-500">كمية طلب التوريد الفورية:</label>
-                            <div className="flex items-center gap-1.5">
-                              <div className="relative flex-1">
-                                <input 
-                                  type="number"
-                                  min="1"
-                                  placeholder="الكمية"
-                                  value={quickRestockQty}
-                                  onChange={(e) => setQuickRestockQty(e.target.value)}
-                                  className="w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-right font-bold text-slate-800 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/20"
-                                  required
-                                  autoFocus
-                                />
-                                <span className="absolute left-2 top-1/2 -translate-y-1/2 text-3xs text-slate-400 font-bold">علبة</span>
-                              </div>
-                              <button
-                                onClick={() => handleConfirmQuickRestock(report)}
-                                disabled={loading || !quickRestockQty}
-                                className="rounded-md bg-teal-600 px-3 py-1.5 text-2xs font-bold text-white hover:bg-teal-700 transition-colors shrink-0 disabled:bg-slate-300"
-                              >
-                                تأكيد
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setQuickRestockItem(null);
-                                  setQuickRestockQty("");
-                                }}
-                                className="rounded-md bg-slate-200 px-2.5 py-1.5 text-2xs font-bold text-slate-600 hover:bg-slate-300 transition-colors shrink-0"
-                              >
-                                إلغاء
-                              </button>
-                            </div>
-                          </motion.div>
-                        ) : (
-                          <div className="flex gap-2 pt-2 border-t border-slate-100">
-                            <button
-                              onClick={() => handleScheduleRestockVisit(report)}
-                              className="flex-1 rounded-lg bg-teal-50 hover:bg-teal-100 px-2 py-1.5 text-2xs font-bold text-teal-800 transition-colors flex items-center justify-center gap-1"
-                              title="جدولة زيارة وتعبئة البيانات تلقائياً"
-                            >
-                              <Calendar className="h-3.5 w-3.5 text-teal-600" />
-                              <span>تخطيط زيارة توريد</span>
-                            </button>
-                            <button
-                              onClick={() => {
-                                setQuickRestockItem(report);
-                                setQuickRestockQty("20");
-                              }}
-                              className="flex-1 rounded-lg bg-slate-900 hover:bg-slate-800 px-2 py-1.5 text-2xs font-bold text-white transition-colors flex items-center justify-center gap-1"
-                              title="إرسال طلبية توريد فورية باسم الصيدلية"
-                            >
-                              <ShoppingCart className="h-3.5 w-3.5 text-teal-400" />
-                              <span>طلب توريد فوري</span>
-                            </button>
-                          </div>
-                        )}
-                      </motion.div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
+            {/* Alerts Dashboard: Products Below Threshold & Urgent Restocking Pharmacies */}
+            <AlertsDashboard
+              products={products}
+              stockReports={stockReports}
+              clients={uniqueClients}
+              orders={orders}
+              defaultThreshold={lowStockThreshold}
+              onThresholdChange={(next) => setLowStockThreshold(next)}
+              onScheduleRestockVisit={handleScheduleRestockVisit}
+              onQuickRestock={handleConfirmQuickRestock}
+              onRefreshData={() => fetchUserSpecificData(false, true)}
+              onNavigateToCatalog={() => setRepTab("catalog")}
+              isLoading={isSyncing}
+            />
 
             {/* TAB CONTENTS */}
             <div className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
               
               {/* TAB 0: ADVANCED FIRESTORE ANALYTICS & METRICS DASHBOARD */}
               {repTab === "analytics" && (
-                <div className="p-4 sm:p-5">
+                <div className="p-4 sm:p-5 space-y-6">
                   <AdminAnalyticsDashboard
                     initialUsers={registeredUsers}
                     initialNotifications={notifications}
@@ -6323,227 +8762,538 @@ export default function App() {
                     onUpdateSettings={handleUpdateAppSetting}
                     onNavigateTab={(tab) => setRepTab(tab as any)}
                   />
+                  <hr className="border-slate-200" />
+                  <SalesReports orders={orders} />
                 </div>
               )}
 
               {/* TAB 1: CUSTOMER ORDERS LIST */}
-              {repTab === "orders" && (
-                <div className="divide-y divide-slate-100">
-                  <div className="bg-slate-50 p-4 flex items-center justify-between flex-wrap gap-2">
-                    <div>
-                      <span className="font-bold text-slate-800 text-sm block">
-                        طلبيات المستلزمات والأدوية الواردة من الصيدليات والعيادات
-                      </span>
-                      <span className="text-xs text-slate-500 font-medium">
-                        إدارة واعتماد الطلبيات وتحديد الحالات (معلق، مقبول، تم التسليم، ملغي)
-                      </span>
-                    </div>
-                    {orders.length > 0 && (
-                      <button
-                        onClick={handleExportOrdersCSV}
-                        className="inline-flex items-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-1.5 text-xs font-bold transition-all shadow-2xs"
-                      >
-                        <Download className="h-4 w-4" />
-                        <span>تصدير CSV / Excel</span>
-                      </button>
-                    )}
-                  </div>
+              {repTab === "orders" && (() => {
+                const activeOrders = orders.filter(o => !o.isArchived);
+                const archivedCount = orders.filter(o => o.isArchived).length;
+                const canArchiveCount = activeOrders.filter(o => o.status === "completed" || o.status === "cancelled").length;
 
-                  {/* Order Status Filters Bar */}
-                  {orders.length > 0 && (
-                    <div className="flex items-center gap-1.5 p-3 bg-slate-100/70 border-b border-slate-200 overflow-x-auto text-xs font-bold scrollbar-none">
-                      <button
-                        onClick={() => setOrderStatusFilter("all")}
-                        className={`px-3 py-1.5 rounded-xl transition-all ${
-                          orderStatusFilter === "all"
-                            ? "bg-slate-900 text-white shadow-xs"
-                            : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
-                        }`}
-                      >
-                        الكل ({orders.length})
-                      </button>
-                      <button
-                        onClick={() => setOrderStatusFilter("pending")}
-                        className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
-                          orderStatusFilter === "pending"
-                            ? "bg-amber-600 text-white shadow-xs"
-                            : "bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-300"
-                        }`}
-                      >
-                        <Hourglass className="h-3.5 w-3.5 text-amber-600 animate-pulse" />
-                        <span>معلق ({orders.filter(o => o.status === "pending").length})</span>
-                      </button>
-                      <button
-                        onClick={() => setOrderStatusFilter("approved")}
-                        className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
-                          orderStatusFilter === "approved"
-                            ? "bg-cyan-600 text-white shadow-xs"
-                            : "bg-cyan-50 text-cyan-900 hover:bg-cyan-100 border border-cyan-300"
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600" />
-                        <span>مقبول ومؤكد ({orders.filter(o => o.status === "approved").length})</span>
-                      </button>
-                      <button
-                        onClick={() => setOrderStatusFilter("completed")}
-                        className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
-                          orderStatusFilter === "completed"
-                            ? "bg-emerald-600 text-white shadow-xs"
-                            : "bg-emerald-50 text-emerald-900 hover:bg-emerald-100 border border-emerald-300"
-                        }`}
-                      >
-                        <CheckCheck className="h-3.5 w-3.5 text-emerald-600" />
-                        <span>تم التسليم ({orders.filter(o => o.status === "completed").length})</span>
-                      </button>
-                      <button
-                        onClick={() => setOrderStatusFilter("cancelled")}
-                        className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
-                          orderStatusFilter === "cancelled"
-                            ? "bg-rose-600 text-white shadow-xs"
-                            : "bg-rose-50 text-rose-900 hover:bg-rose-100 border border-rose-300"
-                        }`}
-                      >
-                        <XCircle className="h-3.5 w-3.5 text-rose-600" />
-                        <span>ملغي ({orders.filter(o => o.status === "cancelled").length})</span>
-                      </button>
-                    </div>
-                  )}
+                const entityCounts = new Map<string, number>();
+                const clientCounts = new Map<string, number>();
+                activeOrders.forEach((o) => {
+                  const entity = (o.entityName || "").trim();
+                  const client = (o.clientName || "").trim();
+                  if (entity) entityCounts.set(entity, (entityCounts.get(entity) || 0) + 1);
+                  if (client) clientCounts.set(client, (clientCounts.get(client) || 0) + 1);
+                });
+                const uniqueEntities = Array.from(entityCounts.entries()).sort((a, b) => a[0].localeCompare(b[0], "ar"));
+                const uniqueClients = Array.from(clientCounts.entries()).sort((a, b) => a[0].localeCompare(b[0], "ar"));
 
-                  {orders.length === 0 ? (
-                    <div className="p-8 text-center text-slate-500">
-                      <ShoppingCart className="mx-auto h-12 w-12 text-slate-300 mb-3" />
-                      لا توجد أي طلبيات مسجلة حالياً بالتطبيق.
-                    </div>
-                  ) : (
-                    <>
-                      {orders
-                        .filter(o => orderStatusFilter === "all" || o.status === orderStatusFilter)
-                        .map((order, orderIdx) => (
-                        <div key={`adm-ord-${order.id || 'o'}-${orderIdx}`} className="p-3.5 sm:p-5 flex flex-col md:flex-row md:items-start justify-between gap-4 w-full">
-                          <div className="space-y-2 w-full">
-                            <div className="flex items-center gap-2 flex-wrap justify-between sm:justify-start">
-                              <span className="font-black text-slate-950 text-base">{order.entityName}</span>
-                              <span className="text-xs font-bold bg-teal-50 text-teal-700 border border-teal-200/60 px-2.5 py-0.5 rounded-full">
-                                {order.clientName}
-                              </span>
-                              <span className="text-3xs text-slate-400 font-mono">ID: {order.id}</span>
-                            </div>
-                            
-                            {/* Order Products List - Full Width */}
-                            <div className="border border-slate-200/80 rounded-xl bg-slate-50/70 p-2.5 sm:p-3.5 mt-2.5 w-full overflow-x-auto">
-                              <table className="w-full text-right text-xs">
-                                <thead>
-                                  <tr className="text-slate-400 font-bold border-b border-slate-200/80 pb-2">
-                                    <th className="pb-1.5 pl-3">الصنف الدوائي</th>
-                                    <th className="pb-1.5 px-2 text-center">الكمية</th>
-                                    <th className="pb-1.5 pr-2 text-left">السعر</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-100">
-                                  {order.items.map((item, itemIdx) => (
-                                    <tr key={`aoi-${order.id || 'o'}-${orderIdx}-${item.productId || 'p'}-${itemIdx}`} className="text-slate-800 font-medium">
-                                      <td className="py-2 pl-3 font-bold text-slate-900 text-xs">{item.productName}</td>
-                                      <td className="py-2 px-2 text-center font-mono font-black text-teal-700 bg-teal-50/80 rounded">{item.quantity}</td>
-                                      <td className="py-2 pr-2 text-left font-mono text-slate-600 font-semibold">{item.price}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                            <div className="text-2xs text-slate-400 flex items-center gap-1.5 pt-1">
-                              <Clock className="h-3.5 w-3.5" />
-                              <span>تاريخ الإرسال: {new Date(order.createdAt).toLocaleString("ar-YE")}</span>
-                            </div>
-                          </div>
+                const normalizedQuery = orderSearchQuery.trim().toLowerCase();
+                const nowDate = new Date();
+                const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+                const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
+                const startOfMonth = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
+                const customFromMs = orderDateFrom ? new Date(`${orderDateFrom}T00:00:00`).getTime() : null;
+                const customToMs = orderDateTo ? new Date(`${orderDateTo}T23:59:59.999`).getTime() : null;
 
-                          {/* Order Management Actions */}
-                          <div className="flex flex-col md:items-end gap-2.5 shrink-0 w-full md:w-auto pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
-                            <span className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold border shadow-2xs w-full sm:w-auto text-center ${
-                              order.status === "pending" ? "bg-amber-100 text-amber-900 border-amber-300 ring-1 ring-amber-400/40" :
-                              order.status === "approved" ? "bg-cyan-100 text-cyan-800 border-cyan-200/70" :
-                              order.status === "completed" ? "bg-emerald-100 text-emerald-800 border-emerald-200/70" :
-                              "bg-rose-100 text-rose-800 border-rose-200/70"
-                            }`}>
-                              {order.status === "pending" && <Hourglass className="h-3.5 w-3.5 text-amber-600 animate-pulse shrink-0" />}
-                              {order.status === "approved" && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600 shrink-0" />}
-                              {order.status === "completed" && <CheckCheck className="h-3.5 w-3.5 text-emerald-600 shrink-0" />}
-                              {order.status === "cancelled" && <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" />}
-                              <span>
-                                {order.status === "pending" ? "معلق (قيد الانتظار)" :
-                                 order.status === "approved" ? "مقبول ومؤكد" :
-                                 order.status === "completed" ? "تم التوصيل والتسليم" : "ملغي"}
-                              </span>
-                            </span>
+                const filteredOrders = activeOrders
+                  .filter((o) => {
+                    if (orderStatusFilter !== "all" && o.status !== orderStatusFilter) return false;
+                    if (orderEntityFilter && (o.entityName || "").trim() !== orderEntityFilter) return false;
+                    if (orderClientFilter && (o.clientName || "").trim() !== orderClientFilter) return false;
+                    if (orderDatePreset !== "all") {
+                      const orderTime = new Date(o.createdAt).getTime();
+                      if (Number.isNaN(orderTime)) return false;
+                      if (orderDatePreset === "today" && orderTime < startOfToday) return false;
+                      if (orderDatePreset === "week" && orderTime < startOfWeek) return false;
+                      if (orderDatePreset === "month" && orderTime < startOfMonth) return false;
+                      if (orderDatePreset === "custom") {
+                        if (customFromMs !== null && orderTime < customFromMs) return false;
+                        if (customToMs !== null && orderTime > customToMs) return false;
+                      }
+                    }
+                    if (normalizedQuery) {
+                      const matchesClient = (o.clientName || "").toLowerCase().includes(normalizedQuery);
+                      const matchesEntity = (o.entityName || "").toLowerCase().includes(normalizedQuery);
+                      const matchesId = (o.id || "").toLowerCase().includes(normalizedQuery);
+                      if (!matchesClient && !matchesEntity && !matchesId) return false;
+                    }
+                    return true;
+                  })
+                  .sort((a, b) => {
+                    if (orderSortBy === "entityName") {
+                      return (a.entityName || "").localeCompare(b.entityName || "", "ar");
+                    }
+                    if (orderSortBy === "clientName") {
+                      return (a.clientName || "").localeCompare(b.clientName || "", "ar");
+                    }
+                    if (orderSortBy === "oldest") {
+                      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+                    }
+                    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                  });
 
-                            <div className="grid grid-cols-2 gap-1.5 w-full sm:flex sm:flex-wrap sm:w-auto sm:justify-end">
-                              <button
-                                onClick={() => handleOpenPrintInvoice(order)}
-                                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-slate-800 active:scale-95 shadow-2xs cursor-pointer"
-                                title="معاينة وطباعة فاتورة رسمية لهذه الطلبية"
-                                id={`btn-rep-print-order-${order.id}`}
-                              >
-                                <Printer className="h-3.5 w-3.5 text-teal-400" />
-                                <span>طباعة الفاتورة 🖨️</span>
-                              </button>
-                              {order.status !== "approved" && (
-                                <button
-                                  onClick={() => handleUpdateOrderStatus(order.id, "approved")}
-                                  className="inline-flex items-center justify-center gap-1 rounded-xl bg-cyan-600 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-cyan-700 active:scale-95 shadow-2xs"
-                                  title="قبول وتأكيد هذا الطلب"
-                                >
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                  <span>قبول وتأكيد</span>
-                                </button>
-                              )}
-                              {order.status === "approved" && (
-                                <button
-                                  onClick={() => handleUpdateOrderStatus(order.id, "completed")}
-                                  className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-emerald-700 active:scale-95 shadow-2xs"
-                                  title="تحديد الطلب كمسلم ومكتمل"
-                                >
-                                  <CheckCheck className="h-3.5 w-3.5" />
-                                  <span>تسليم ومكتمل</span>
-                                </button>
-                              )}
-                              {order.status !== "pending" && (
-                                <button
-                                  onClick={() => handleUpdateOrderStatus(order.id, "pending")}
-                                  className="inline-flex items-center justify-center gap-1 rounded-xl bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800 border border-amber-300 transition-all hover:bg-amber-100 active:scale-95 shadow-2xs"
-                                  title="وضع الطلب في حالة انتظار مؤقتة (معلق)"
-                                >
-                                  <Hourglass className="h-3.5 w-3.5 text-amber-600" />
-                                  <span>تعليق الطلب</span>
-                                </button>
-                              )}
-                              {order.status !== "cancelled" && (
-                                <button
-                                  onClick={() => handleUpdateOrderStatus(order.id, "cancelled")}
-                                  className="inline-flex items-center justify-center gap-1 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 transition-all hover:bg-rose-100 active:scale-95 border border-rose-200"
-                                  title="إلغاء هذا الطلب"
-                                >
-                                  <XCircle className="h-3.5 w-3.5" />
-                                  <span>إلغاء الطلبية</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      ))}
+                const resetAllOrderFilters = () => {
+                  setOrderStatusFilter("all");
+                  setOrderSearchQuery("");
+                  setOrderEntityFilter("");
+                  setOrderClientFilter("");
+                  setOrderDatePreset("all");
+                  setOrderDateFrom("");
+                  setOrderDateTo("");
+                  setOrderSortBy("newest");
+                };
 
-                      {/* Export CSV Button at Bottom */}
-                      <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end">
+                const hasActiveFilters = Boolean(
+                  orderStatusFilter !== "all" ||
+                  orderSearchQuery.trim() ||
+                  orderEntityFilter ||
+                  orderClientFilter ||
+                  orderDatePreset !== "all" ||
+                  orderDateFrom ||
+                  orderDateTo ||
+                  orderSortBy !== "newest"
+                );
+
+                return (
+                  <div className="divide-y divide-slate-100">
+                    <div className="bg-slate-50 p-4 flex items-center justify-between flex-wrap gap-2">
+                      <div>
+                        <span className="font-bold text-slate-800 text-sm block">
+                          طلبيات المستلزمات والأدوية الواردة من الصيدليات والعيادات
+                        </span>
+                        <span className="text-xs text-slate-500 font-medium">
+                          إدارة واعتماد الطلبيات وتحديد الحالات (معلق، مقبول، تم التسليم، ملغي)
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {orders.length > 0 && (
+                          <button
+                            onClick={() => setShowOrderResponseStats((prev) => !prev)}
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-bold transition-all shadow-2xs cursor-pointer ${
+                              showOrderResponseStats
+                                ? "bg-teal-50 text-teal-800 border-teal-300 hover:bg-teal-100"
+                                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                            }`}
+                            title="عرض أو إخفاء لوحة متوسط سرعة الاستجابة للطلبيات"
+                            id="btn-toggle-order-response-speed"
+                          >
+                            <Gauge className="h-4 w-4 text-teal-600" />
+                            <span>{showOrderResponseStats ? "إخفاء سرعة الاستجابة" : "متوسط سرعة الاستجابة"}</span>
+                          </button>
+                        )}
+                        {canArchiveCount > 0 && (
+                          <button
+                            onClick={handleArchiveAllCompleted}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 px-3.5 py-1.5 text-xs font-bold transition-all shadow-2xs cursor-pointer active:scale-95"
+                            title="نقل جميع الطلبيات المسلمة والملغاة إلى سلة الأرشيف لتقليل الازدحام"
+                          >
+                            <Archive className="h-4 w-4" />
+                            <span>أرشفة المكتملة والملغاة ({canArchiveCount}) 📦</span>
+                          </button>
+                        )}
                         <button
-                          onClick={handleExportOrdersCSV}
-                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-4 py-2.5 text-xs font-bold transition-all shadow-sm active:scale-[0.98]"
+                          onClick={() => setRepTab("archive")}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3.5 py-1.5 text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                          title="عرض الطلبيات المؤرشفة"
                         >
-                          <Download className="h-4 w-4" />
-                          <span>تصدير جميع الطلبيات إلى ملف CSV (Excel) 📥</span>
+                          <Archive className="h-4 w-4 text-indigo-600" />
+                          <span>الأرشيف ({archivedCount})</span>
+                        </button>
+                        {activeOrders.length > 0 && (
+                          <button
+                            onClick={handleExportOrdersCSV}
+                            className="inline-flex items-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-1.5 text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                          >
+                            <Download className="h-4 w-4" />
+                            <span>تصدير CSV / Excel</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Order Response Speed Recharts Analytics Panel */}
+                    {showOrderResponseStats && orders.length > 0 && (
+                      <div className="p-4 bg-slate-50/60 border-b border-slate-200">
+                        <OrderResponseSpeedChart orders={orders} compact />
+                      </div>
+                    )}
+
+                    {/* Order Status Filters Bar */}
+                    {activeOrders.length > 0 && (
+                      <div className="flex items-center gap-1.5 p-3 bg-slate-100/70 border-b border-slate-200 overflow-x-auto text-xs font-bold scrollbar-none">
+                        <button
+                          onClick={() => setOrderStatusFilter("all")}
+                          className={`px-3 py-1.5 rounded-xl transition-all ${
+                            orderStatusFilter === "all"
+                              ? "bg-slate-900 text-white shadow-xs"
+                              : "bg-white text-slate-600 hover:bg-slate-200/70 border border-slate-200"
+                          }`}
+                        >
+                          النشطة ({activeOrders.length})
+                        </button>
+                        <button
+                          onClick={() => setOrderStatusFilter("pending")}
+                          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
+                            orderStatusFilter === "pending"
+                              ? "bg-amber-600 text-white shadow-xs"
+                              : "bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-300"
+                          }`}
+                        >
+                          <Hourglass className="h-3.5 w-3.5 text-amber-600 animate-pulse" />
+                          <span>معلق ({activeOrders.filter(o => o.status === "pending").length})</span>
+                        </button>
+                        <button
+                          onClick={() => setOrderStatusFilter("approved")}
+                          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
+                            orderStatusFilter === "approved"
+                              ? "bg-cyan-600 text-white shadow-xs"
+                              : "bg-cyan-50 text-cyan-900 hover:bg-cyan-100 border border-cyan-300"
+                          }`}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600" />
+                          <span>مقبول ومؤكد ({activeOrders.filter(o => o.status === "approved").length})</span>
+                        </button>
+                        <button
+                          onClick={() => setOrderStatusFilter("completed")}
+                          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
+                            orderStatusFilter === "completed"
+                              ? "bg-emerald-600 text-white shadow-xs"
+                              : "bg-emerald-50 text-emerald-900 hover:bg-emerald-100 border border-emerald-300"
+                          }`}
+                        >
+                          <CheckCheck className="h-3.5 w-3.5 text-emerald-600" />
+                          <span>تم التسليم ({activeOrders.filter(o => o.status === "completed").length})</span>
+                        </button>
+                        <button
+                          onClick={() => setOrderStatusFilter("cancelled")}
+                          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 ${
+                            orderStatusFilter === "cancelled"
+                              ? "bg-rose-600 text-white shadow-xs"
+                              : "bg-rose-50 text-rose-900 hover:bg-rose-100 border border-rose-300"
+                          }`}
+                        >
+                          <XCircle className="h-3.5 w-3.5 text-rose-600" />
+                          <span>ملغي ({activeOrders.filter(o => o.status === "cancelled").length})</span>
                         </button>
                       </div>
-                    </>
-                  )}
-                </div>
-              )}
+                    )}
+
+                    {/* Unified Client, Pharmacy, Date & Sort Filter Bar */}
+                    {activeOrders.length > 0 && (
+                      <div className="p-3 bg-white border-b border-slate-200 space-y-2.5" id="orders-client-pharmacy-filter-bar">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                          {/* Instant Search by Client or Pharmacy Name */}
+                          <div className="relative">
+                            <Search className="h-4 w-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={orderSearchQuery}
+                              onChange={(e) => setOrderSearchQuery(e.target.value)}
+                              placeholder="بحث باسم العميل أو الصيدلية..."
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-8 py-2 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                              id="input-orders-search-client-pharmacy"
+                            />
+                            {orderSearchQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setOrderSearchQuery("")}
+                                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                title="مسح البحث"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Filter by Pharmacy / Entity Name from current orders */}
+                          <div className="relative">
+                            <Building className="h-4 w-4 text-teal-600 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <select
+                              value={orderEntityFilter}
+                              onChange={(e) => setOrderEntityFilter(e.target.value)}
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 py-2 text-xs font-bold text-slate-800 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 cursor-pointer"
+                              id="select-orders-filter-pharmacy"
+                            >
+                              <option value="">كل الصيدليات / المنشآت ({uniqueEntities.length})</option>
+                              {uniqueEntities.map(([entityName, count]) => (
+                                <option key={entityName} value={entityName}>
+                                  {entityName} ({count})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {/* Filter by Client Name from current orders */}
+                          <div className="relative">
+                            <UserIcon className="h-4 w-4 text-teal-600 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <select
+                              value={orderClientFilter}
+                              onChange={(e) => setOrderClientFilter(e.target.value)}
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 py-2 text-xs font-bold text-slate-800 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 cursor-pointer"
+                              id="select-orders-filter-client"
+                            >
+                              <option value="">كل العملاء ({uniqueClients.length})</option>
+                              {uniqueClients.map(([clientName, count]) => (
+                                <option key={clientName} value={clientName}>
+                                  {clientName} ({count})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {/* Filter by Date Preset */}
+                          <div className="relative">
+                            <Calendar className="h-4 w-4 text-teal-600 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <select
+                              value={orderDatePreset}
+                              onChange={(e) => {
+                                const val = e.target.value as "all" | "today" | "week" | "month" | "custom";
+                                setOrderDatePreset(val);
+                                if (val !== "custom") {
+                                  setOrderDateFrom("");
+                                  setOrderDateTo("");
+                                }
+                              }}
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 py-2 text-xs font-bold text-slate-800 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 cursor-pointer"
+                              id="select-orders-filter-date"
+                            >
+                              <option value="all">التاريخ: كل التواريخ</option>
+                              <option value="today">التاريخ: اليوم فقط</option>
+                              <option value="week">التاريخ: آخر 7 أيام</option>
+                              <option value="month">التاريخ: هذا الشهر</option>
+                              <option value="custom">التاريخ: تحديد فترة مخصصة...</option>
+                            </select>
+                          </div>
+
+                          {/* Sort by Date, Pharmacy Name, or Client Name */}
+                          <div className="relative">
+                            <ArrowUpDown className="h-4 w-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <select
+                              value={orderSortBy}
+                              onChange={(e) => setOrderSortBy(e.target.value as "newest" | "oldest" | "entityName" | "clientName")}
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-3 py-2 text-xs font-bold text-slate-800 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 cursor-pointer"
+                              id="select-orders-sort-by"
+                            >
+                              <option value="newest">الفرز: الأحدث أولاً</option>
+                              <option value="oldest">الفرز: الأقدم أولاً</option>
+                              <option value="entityName">الفرز: حسب اسم الصيدلية (أ - ي)</option>
+                              <option value="clientName">الفرز: حسب اسم العميل (أ - ي)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {orderDatePreset === "custom" && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 bg-teal-50/50 border border-teal-200/70 rounded-xl p-2.5">
+                            <div className="flex items-center gap-2">
+                              <label htmlFor="input-orders-date-from" className="text-xs font-bold text-slate-700 shrink-0">
+                                من تاريخ:
+                              </label>
+                              <input
+                                type="date"
+                                id="input-orders-date-from"
+                                value={orderDateFrom}
+                                onChange={(e) => setOrderDateFrom(e.target.value)}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <label htmlFor="input-orders-date-to" className="text-xs font-bold text-slate-700 shrink-0">
+                                إلى تاريخ:
+                              </label>
+                              <input
+                                type="date"
+                                id="input-orders-date-to"
+                                value={orderDateTo}
+                                onChange={(e) => setOrderDateTo(e.target.value)}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {hasActiveFilters && (
+                          <div className="flex items-center justify-between gap-2 text-2xs pt-0.5">
+                            <span className="font-bold text-slate-600">
+                              النتائج المعروضة: <span className="text-teal-700 font-black">{filteredOrders.length}</span> من أصل {activeOrders.length} طلبية
+                            </span>
+                            <button
+                              type="button"
+                              onClick={resetAllOrderFilters}
+                              className="inline-flex items-center gap-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 font-bold transition-colors cursor-pointer"
+                              id="btn-reset-orders-name-filters"
+                            >
+                              <X className="h-3 w-3" />
+                              <span>مسح كل الفلاتر</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {activeOrders.length === 0 ? (
+                      <div className="p-8 text-center text-slate-500 space-y-3">
+                        <ShoppingCart className="mx-auto h-12 w-12 text-slate-300" />
+                        <p className="font-bold text-slate-700 text-sm">لا توجد أي طلبيات نشطة حالياً في القائمة الرئيسية.</p>
+                        {archivedCount > 0 && (
+                          <div className="pt-2">
+                            <button
+                              onClick={() => setRepTab("archive")}
+                              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 px-4 py-2 text-xs font-bold shadow-sm transition-all"
+                            >
+                              <Archive className="h-4 w-4" />
+                              <span>عرض الطلبيات المؤرشفة في سلة الأرشيف ({archivedCount})</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : filteredOrders.length === 0 ? (
+                      <div className="p-8 text-center text-slate-500 space-y-3">
+                        <Search className="mx-auto h-10 w-10 text-slate-300" />
+                        <p className="font-bold text-slate-700 text-sm">لا توجد طلبيات مطابقة لخيارات التصفية المحددة.</p>
+                        <button
+                          type="button"
+                          onClick={resetAllOrderFilters}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-4 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          <span>عرض جميع الطلبيات</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {filteredOrders.map((order, orderIdx) => (
+                          <div key={`adm-ord-${order.id || 'o'}-${orderIdx}`} className="p-3.5 sm:p-5 flex flex-col md:flex-row md:items-start justify-between gap-4 w-full">
+                            <div className="space-y-2 w-full">
+                              <div className="flex items-center gap-2 flex-wrap justify-between sm:justify-start">
+                                <span className="font-black text-slate-950 text-base">{order.entityName}</span>
+                                <span className="text-xs font-bold bg-teal-50 text-teal-700 border border-teal-200/60 px-2.5 py-0.5 rounded-full">
+                                  {order.clientName}
+                                </span>
+                                <span className="text-3xs text-slate-400 font-mono">ID: {order.id}</span>
+                              </div>
+                              
+                              {/* Order Products List - Full Width */}
+                              <div className="border border-slate-200/80 rounded-xl bg-slate-50/70 p-2.5 sm:p-3.5 mt-2.5 w-full overflow-x-auto">
+                                <table className="w-full text-right text-xs">
+                                  <thead>
+                                    <tr className="text-slate-400 font-bold border-b border-slate-200/80 pb-2">
+                                      <th className="pb-1.5 pl-3">الصنف الدوائي</th>
+                                      <th className="pb-1.5 px-2 text-center">الكمية</th>
+                                      <th className="pb-1.5 pr-2 text-left">السعر</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100">
+                                    {order.items.map((item, itemIdx) => (
+                                      <tr key={`aoi-${order.id || 'o'}-${orderIdx}-${item.productId || 'p'}-${itemIdx}`} className="text-slate-800 font-medium">
+                                        <td className="py-2 pl-3 font-bold text-slate-900 text-xs">{item.productName}</td>
+                                        <td className="py-2 px-2 text-center font-mono font-black text-teal-700 bg-teal-50/80 rounded">{item.quantity}</td>
+                                        <td className="py-2 pr-2 text-left font-mono text-slate-600 font-semibold">{item.price}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                              <div className="text-2xs text-slate-400 flex items-center gap-1.5 pt-1">
+                                <Clock className="h-3.5 w-3.5" />
+                                <span>تاريخ الإرسال: {new Date(order.createdAt).toLocaleString("ar-YE")}</span>
+                              </div>
+                            </div>
+
+                            {/* Order Management Actions */}
+                            <div className="flex flex-col md:items-end gap-2.5 shrink-0 w-full md:w-auto pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
+                              <span className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold border shadow-2xs w-full sm:w-auto text-center ${
+                                order.status === "pending" ? "bg-amber-100 text-amber-900 border-amber-300 ring-1 ring-amber-400/40" :
+                                order.status === "approved" ? "bg-cyan-100 text-cyan-800 border-cyan-200/70" :
+                                order.status === "completed" ? "bg-emerald-100 text-emerald-800 border-emerald-200/70" :
+                                "bg-rose-100 text-rose-800 border-rose-200/70"
+                              }`}>
+                                {order.status === "pending" && <Hourglass className="h-3.5 w-3.5 text-amber-600 animate-pulse shrink-0" />}
+                                {order.status === "approved" && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600 shrink-0" />}
+                                {order.status === "completed" && <CheckCheck className="h-3.5 w-3.5 text-emerald-600 shrink-0" />}
+                                {order.status === "cancelled" && <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" />}
+                                <span>
+                                  {order.status === "pending" ? "معلق (قيد الانتظار)" :
+                                   order.status === "approved" ? "مقبول ومؤكد" :
+                                   order.status === "completed" ? "تم التوصيل والتسليم" : "ملغي"}
+                                </span>
+                              </span>
+
+                              <div className="grid grid-cols-2 gap-1.5 w-full sm:flex sm:flex-wrap sm:w-auto sm:justify-end">
+                                <button
+                                  onClick={() => handleOpenPrintInvoice(order)}
+                                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-slate-800 active:scale-95 shadow-2xs cursor-pointer"
+                                  title="معاينة وطباعة فاتورة رسمية لهذه الطلبية"
+                                  id={`btn-rep-print-order-${order.id}`}
+                                >
+                                  <Printer className="h-3.5 w-3.5 text-teal-400" />
+                                  <span>طباعة الفاتورة 🖨️</span>
+                                </button>
+                                {order.status !== "approved" && (
+                                  <button
+                                    onClick={() => handleUpdateOrderStatus(order.id, "approved")}
+                                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-cyan-600 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-cyan-700 active:scale-95 shadow-2xs"
+                                    title="قبول وتأكيد هذا الطلب"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    <span>قبول وتأكيد</span>
+                                  </button>
+                                )}
+                                {order.status === "approved" && (
+                                  <button
+                                    onClick={() => handleUpdateOrderStatus(order.id, "completed")}
+                                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white transition-all hover:bg-emerald-700 active:scale-95 shadow-2xs"
+                                    title="تحديد الطلب كمسلم ومكتمل"
+                                  >
+                                    <CheckCheck className="h-3.5 w-3.5" />
+                                    <span>تسليم ومكتمل</span>
+                                  </button>
+                                )}
+                                {order.status !== "pending" && (
+                                  <button
+                                    onClick={() => handleUpdateOrderStatus(order.id, "pending")}
+                                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-amber-50 px-3 py-2 text-xs font-bold text-amber-800 border border-amber-300 transition-all hover:bg-amber-100 active:scale-95 shadow-2xs"
+                                    title="وضع الطلب في حالة انتظار مؤقتة (معلق)"
+                                  >
+                                    <Hourglass className="h-3.5 w-3.5 text-amber-600" />
+                                    <span>تعليق الطلب</span>
+                                  </button>
+                                )}
+                                {order.status !== "cancelled" && (
+                                  <button
+                                    onClick={() => handleUpdateOrderStatus(order.id, "cancelled")}
+                                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 transition-all hover:bg-rose-100 active:scale-95 border border-rose-200"
+                                    title="إلغاء هذا الطلب"
+                                  >
+                                    <XCircle className="h-3.5 w-3.5" />
+                                    <span>إلغاء الطلبية</span>
+                                  </button>
+                                )}
+                                <button
+                                    onClick={() => handleArchiveOrder(order.id, true)}
+                                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-100 active:scale-95 border border-indigo-200 transition-all shadow-2xs cursor-pointer"
+                                    title="نقل هذه الطلبية إلى سلة الأرشيف لتقليل الازدحام"
+                                  >
+                                    <Archive className="h-3.5 w-3.5 text-indigo-600" />
+                                    <span>أرشفة الطلب 📦</span>
+                                  </button>
+
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+
+                        {/* Export CSV Button at Bottom */}
+                        <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end">
+                          <button
+                            onClick={handleExportOrdersCSV}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-4 py-2.5 text-xs font-bold transition-all shadow-sm active:scale-[0.98]"
+                          >
+                            <Download className="h-4 w-4" />
+                            <span>تصدير الطلبيات النشطة إلى ملف CSV (Excel) 📥</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* TAB 2: EXCEL STOCK REPORT MASTER */}
               {repTab === "inventory" && (
@@ -6675,19 +9425,40 @@ export default function App() {
                           required
                         />
                       </div>
-
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1.5">المادة الفعالة (Active Ingredient)</label>
+                        <input
+                          type="text"
+                          placeholder="مثال: Paracetamol"
+                          value={newProductForm.activeIngredient}
+                          onChange={(e) => setNewProductForm({ ...newProductForm, activeIngredient: e.target.value })}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-right text-xs font-medium focus:border-teal-500 focus:outline-none"
+                        />
+                      </div>
                       <div>
                         <div className="flex items-center justify-between mb-1.5">
                           <label className="block text-xs font-semibold text-slate-600">الفئة أو تصنيف الصنف *</label>
-                          <button
-                            type="button"
-                            onClick={() => setIsCategoryManagerOpen(true)}
-                            className="inline-flex items-center gap-1 text-3xs font-bold text-teal-700 hover:text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg px-2 py-0.5 transition-colors cursor-pointer"
-                            title="إدارة وإضافة تصنيفات جديدة وتخصيص الألوان"
-                          >
-                            <Palette className="h-3 w-3 text-teal-600" />
-                            <span>إدارة التصنيفات والألوان</span>
-                          </button>
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              onClick={handleCategorizeProduct}
+                              disabled={loading}
+                              className="inline-flex items-center gap-1 text-3xs font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg px-2 py-0.5 transition-colors cursor-pointer disabled:opacity-50"
+                              title="تحليل اسم الصنف واقتراح التصنيف تلقائياً عبر Gemini AI"
+                            >
+                              <Sparkles className="h-3 w-3 text-indigo-600" />
+                              <span>{loading ? "جاري التحليل..." : "تصنيف AI"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsCategoryManagerOpen(true)}
+                              className="inline-flex items-center gap-1 text-3xs font-bold text-teal-700 hover:text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg px-2 py-0.5 transition-colors cursor-pointer"
+                              title="إدارة وإضافة تصنيفات جديدة وتخصيص الألوان"
+                            >
+                              <Palette className="h-3 w-3 text-teal-600" />
+                              <span>إدارة</span>
+                            </button>
+                          </div>
                         </div>
 
                         <div className="space-y-1.5">
@@ -6802,15 +9573,39 @@ export default function App() {
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="block text-xs font-semibold text-slate-600 mb-1.5">وصف مختصر للصنف ومؤشر الاستخدام</label>
-                        <input
-                          type="text"
-                          placeholder="مثال: خافض حرارة ومسكن فعال يحتوي على باراسيتامول..."
-                          value={newProductForm.description}
-                          onChange={(e) => setNewProductForm({ ...newProductForm, description: e.target.value })}
-                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-right text-xs font-medium focus:border-teal-500 focus:outline-none"
-                        />
+                      <div className="sm:col-span-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="sm:col-span-1">
+                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">الرصيد المتاح بالمخزون (اختياري)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            placeholder="مثال: 25"
+                            value={newProductForm.stock}
+                            onChange={(e) => setNewProductForm({ ...newProductForm, stock: e.target.value })}
+                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-right text-xs font-medium focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
+                        <div className="sm:col-span-1">
+                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">حد التنبيه الخاص بالصنف (افتراضي: {lowStockThreshold})</label>
+                          <input
+                            type="number"
+                            min="1"
+                            placeholder={`افتراضي: ${lowStockThreshold}`}
+                            value={newProductForm.lowStockThreshold}
+                            onChange={(e) => setNewProductForm({ ...newProductForm, lowStockThreshold: e.target.value })}
+                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-right text-xs font-medium focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
+                        <div className="sm:col-span-1">
+                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">وصف مختصر للصنف ومؤشر الاستخدام</label>
+                          <input
+                            type="text"
+                            placeholder="مثال: خافض حرارة ومسكن فعال..."
+                            value={newProductForm.description}
+                            onChange={(e) => setNewProductForm({ ...newProductForm, description: e.target.value })}
+                            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-right text-xs font-medium focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -6822,133 +9617,526 @@ export default function App() {
                     </button>
                   </form>
 
-                  {/* List of current products with option to delete */}
-                  <div className="space-y-3 w-full">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-sm font-black text-slate-900">أصناف الكتالوج الحالية في التطبيق ({products.length})</h4>
-                    </div>
+                  {/* Smart Catalog Classification (التصنيف الذكي للكتالوج) */}
+                  {(() => {
+                    const generalCount = products.filter(
+                      (p) => !p.category || p.category.trim() === "" || p.category.trim() === "عام"
+                    ).length;
+                    const changedSuggestionsCount = aiCatalogSuggestions.filter(
+                      (s) => s.suggestedCategory !== s.currentCategory
+                    ).length;
+                    const newSuggestedCategories = Array.from(
+                      new Set(
+                        aiCatalogSuggestions
+                          .filter((s) => s.suggestedCategory && !availableCategories.includes(s.suggestedCategory))
+                          .map((s) => s.suggestedCategory)
+                      )
+                    );
+                    const displayedSuggestions = aiShowOnlyChanges
+                      ? aiCatalogSuggestions.filter(
+                          (s) =>
+                            s.suggestedCategory !== s.currentCategory ||
+                            Boolean(s.isNewCategory) ||
+                            (!s.currentActiveIngredient && s.detectedActiveIngredient)
+                        )
+                      : aiCatalogSuggestions;
+                    const selectedCount = aiCatalogSuggestions.filter((s) => s.selected).length;
 
-                    {/* Mobile View: Full Width Product Cards */}
-                    <div className="grid grid-cols-1 gap-3 md:hidden w-full">
-                      {products.map((prod, idx) => (
-                        <div
-                          key={`adm-mob-prod-${prod.id || 'p'}-${idx}`}
-                          className="p-3.5 rounded-2xl border border-slate-200 bg-white shadow-2xs space-y-2.5 w-full"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="font-black text-slate-950 text-sm">{prod.name}</div>
-                              <span
-                                className="inline-flex items-center gap-1 mt-0.5 text-3xs font-bold px-2 py-0.5 rounded-full border shadow-3xs"
-                                style={{
-                                  backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
-                                  borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
-                                  color: getCategoryColor(prod.category, categoryColors),
-                                }}
-                              >
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full"
-                                  style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
-                                />
-                                {prod.category}
-                              </span>
+                    return (
+                      <div className="rounded-2xl border border-indigo-200 bg-gradient-to-l from-indigo-50/70 via-white to-teal-50/50 p-3.5 sm:p-4 shadow-2xs space-y-3">
+                        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <div className="h-7 w-7 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                                <Wand2 className="h-4 w-4" />
+                              </div>
+                              <h4 className="text-sm font-black text-slate-900">
+                                التصنيف الذكي للكتالوج (Gemini AI)
+                              </h4>
                             </div>
-                            <div className="text-left shrink-0">
-                              <div className="font-mono font-black text-teal-700 text-sm">{prod.price}</div>
-                              <div className="text-3xs text-slate-400">للـ {prod.unit}</div>
-                            </div>
+                            <p className="text-2xs text-slate-600 pr-9">
+                              تحليل أسماء الأصناف والمواد الفعالة تلقائياً وتوزيعها على التصنيفات المتاحة ({availableCategories.length} تصنيفاً) أو اقتراح تصنيفات جديدة، مع تحديث قاعدة البيانات فور موافقتك.
+                            </p>
+                            <label className="inline-flex items-center gap-1.5 pr-9 pt-0.5 text-3xs font-bold text-indigo-800 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={aiAllowNewCategories}
+                                onChange={(e) => setAiAllowNewCategories(e.target.checked)}
+                                className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                              />
+                              <span>اقتراح تصنيفات جديدة تلقائياً عند الحاجة</span>
+                            </label>
                           </div>
 
-                          {prod.description && (
-                            <p className="text-xs text-slate-600 bg-slate-50 p-2 rounded-xl border border-slate-100 leading-relaxed">
-                              {prod.description}
-                            </p>
-                          )}
-
-                          <div className="flex items-center justify-between pt-1 border-t border-slate-100">
-                            {prod.bonus ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-2xs font-black text-amber-900">
-                                🎁 البونص {formatBonusDisplay(prod.bonus)}
+                          <div className="flex flex-wrap items-center gap-2 pr-9 md:pr-0">
+                            <button
+                              type="button"
+                              disabled={aiClassifyingCatalog || aiApplyingCatalog || generalCount === 0}
+                              onClick={() => handleBatchClassifyCatalog("general")}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <Sparkles className={`h-3.5 w-3.5 ${aiClassifyingCatalog && aiClassificationScope === "general" ? "animate-spin" : ""}`} />
+                              <span>
+                                {aiClassifyingCatalog && aiClassificationScope === "general"
+                                  ? "جاري تحليل الأصناف..."
+                                  : `تصنيف الأصناف العامة (${generalCount})`}
                               </span>
-                            ) : (
-                              <span className="text-3xs text-slate-400">بدون بونص</span>
-                            )}
+                            </button>
 
                             <button
-                              onClick={() => handleDeleteProduct(prod.id, prod.name)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 active:scale-95 transition-all"
-                              title="حذف الصنف"
+                              type="button"
+                              disabled={aiClassifyingCatalog || aiApplyingCatalog || products.length === 0}
+                              onClick={() => handleBatchClassifyCatalog("all")}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-white hover:bg-indigo-50 text-indigo-800 border border-indigo-200 px-3 py-2 text-xs font-bold shadow-2xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>حذف الصنف</span>
+                              <Tags className="h-3.5 w-3.5 text-indigo-600" />
+                              <span>
+                                {aiClassifyingCatalog && aiClassificationScope === "all"
+                                  ? "جاري تحليل الكتالوج..."
+                                  : `تحليل كل الكتالوج (${products.length})`}
+                              </span>
                             </button>
                           </div>
                         </div>
-                      ))}
-                    </div>
 
-                    {/* Desktop View: Full Responsive Table */}
-                    <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-200 w-full bg-white shadow-2xs">
-                      <table className="w-full text-right text-xs border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
-                            <th className="p-3">اسم الصنف</th>
-                            <th className="p-3">الفئة</th>
-                            <th className="p-3 text-center">السعر والوحدة</th>
-                            <th className="p-3 text-center">البونص 🎁</th>
-                            <th className="p-3">الوصف</th>
-                            <th className="p-3 text-center">إجراءات</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {products.map((prod, idx) => (
-                            <tr key={`adm-prod-${prod.id || 'p'}-${idx}`} className="hover:bg-slate-50 transition-colors">
-                              <td className="p-3">
-                                <div className="font-bold text-slate-900">{prod.name}</div>
-                                <div className="text-xs text-teal-700 font-medium mt-0.5">{prod.description}</div>
-                              </td>
-                              <td className="p-3 text-slate-600">
-                                <span
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-3xs font-bold border shadow-3xs"
-                                  style={{
-                                    backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
-                                    borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
-                                    color: getCategoryColor(prod.category, categoryColors),
-                                  }}
-                                >
-                                  <span
-                                    className="w-2 h-2 rounded-full"
-                                    style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
-                                  />
-                                  {prod.category}
+                        {aiCatalogSuggestions.length > 0 && (
+                          <div className="rounded-xl border border-indigo-200/80 bg-white p-3 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-black text-slate-900">
+                                  نتائج التحليل ({aiCatalogSuggestions.length} صنف)
                                 </span>
-                              </td>
-                              <td className="p-3 text-center font-mono text-teal-700 font-bold">{prod.price} / {prod.unit}</td>
-                              <td className="p-3 text-center">
+                                <span className="text-3xs text-indigo-700 font-bold">
+                                  • تغييرات مقترحة: {changedSuggestionsCount}
+                                </span>
+                                {newSuggestedCategories.length > 0 && (
+                                  <span className="text-3xs text-amber-700 font-bold">
+                                    • تصنيفات جديدة مقترحة: {newSuggestedCategories.length}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="inline-flex items-center gap-1.5 text-3xs font-bold text-slate-700 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={aiApplyDetectedIngredient}
+                                    onChange={(e) => setAiApplyDetectedIngredient(e.target.checked)}
+                                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                  />
+                                  <span>تعبئة المادة الفعالة الفارغة تلقائياً</span>
+                                </label>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setAiShowOnlyChanges((prev) => !prev)}
+                                  className="rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-3xs font-bold text-slate-700 cursor-pointer"
+                                >
+                                  {aiShowOnlyChanges ? "عرض كل النتائج" : "عرض التغييرات فقط"}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const allSelected = displayedSuggestions.every((d) => d.selected);
+                                    const displayedIds = new Set(displayedSuggestions.map((d) => d.id));
+                                    setAiCatalogSuggestions((prev) =>
+                                      prev.map((s) =>
+                                        displayedIds.has(s.id) ? { ...s, selected: !allSelected } : s
+                                      )
+                                    );
+                                  }}
+                                  className="rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-3xs font-bold text-slate-700 cursor-pointer"
+                                >
+                                  {displayedSuggestions.length > 0 && displayedSuggestions.every((d) => d.selected)
+                                    ? "إلغاء تحديد الكل"
+                                    : "تحديد الكل"}
+                                </button>
+                              </div>
+                            </div>
+
+                            {newSuggestedCategories.length > 0 && (
+                              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-3xs text-amber-900">
+                                <span className="font-black">تصنيفات جديدة سيُضاف اعتمادها لقائمة النظام تلقائياً: </span>
+                                <span className="font-bold">{newSuggestedCategories.join(" • ")}</span>
+                              </div>
+                            )}
+
+                            {displayedSuggestions.length === 0 ? (
+                              <div className="p-4 text-center text-xs text-slate-500">
+                                جميع الأصناف المحلّلة مطابقة لتصنيفاتها الحالية. يمكنك الضغط على "عرض كل النتائج" لمراجعتها.
+                              </div>
+                            ) : (
+                              <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
+                                {displayedSuggestions.map((item) => {
+                                  const isChanged = item.suggestedCategory !== item.currentCategory;
+                                  const isNewCat = !availableCategories.includes(item.suggestedCategory);
+                                  const rowOptions = isNewCat
+                                    ? [item.suggestedCategory, ...availableCategories]
+                                    : availableCategories;
+                                  return (
+                                    <div
+                                      key={`ai-cat-${item.id}`}
+                                      className={`p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+                                        item.selected ? "bg-indigo-50/35" : "bg-white opacity-75"
+                                      }`}
+                                    >
+                                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                        <input
+                                          type="checkbox"
+                                          checked={item.selected}
+                                          onChange={(e) =>
+                                            setAiCatalogSuggestions((prev) =>
+                                              prev.map((s) =>
+                                                s.id === item.id ? { ...s, selected: e.target.checked } : s
+                                              )
+                                            )
+                                          }
+                                          className="mt-1 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0 cursor-pointer"
+                                        />
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                          <div className="font-bold text-slate-900 truncate">{item.productName}</div>
+                                          <div className="text-3xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                                            <span>الحالي: <strong className="text-slate-700">{item.currentCategory}</strong></span>
+                                            <span>·</span>
+                                            <span>الثقة: <strong className="text-indigo-700">{item.confidence}</strong></span>
+                                            {item.detectedActiveIngredient && (
+                                              <>
+                                                <span>·</span>
+                                                <span className="text-teal-700 font-medium">
+                                                  المادة العلمية: {item.detectedActiveIngredient}
+                                                </span>
+                                              </>
+                                            )}
+                                          </div>
+                                          {item.reason && (
+                                            <div className="text-3xs text-slate-500">{item.reason}</div>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <div className="flex items-center gap-2 shrink-0 pr-6 sm:pr-0">
+                                        <select
+                                          value={item.suggestedCategory}
+                                          onChange={(e) =>
+                                            setAiCatalogSuggestions((prev) =>
+                                              prev.map((s) =>
+                                                s.id === item.id
+                                                  ? {
+                                                      ...s,
+                                                      suggestedCategory: e.target.value,
+                                                      isNewCategory: !availableCategories.includes(e.target.value),
+                                                      selected: true,
+                                                    }
+                                                  : s
+                                              )
+                                            )
+                                          }
+                                          style={{
+                                            borderRightColor: getCategoryColor(item.suggestedCategory, categoryColors),
+                                            borderRightWidth: "4px",
+                                          }}
+                                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-2xs font-bold text-slate-800 focus:border-indigo-500 focus:outline-none cursor-pointer"
+                                        >
+                                          {rowOptions.map((cat) => (
+                                            <option key={cat} value={cat}>
+                                              {!availableCategories.includes(cat) ? `${cat} (جديد)` : cat}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        {isNewCat ? (
+                                          <span className="text-3xs font-bold text-amber-700">جديد</span>
+                                        ) : isChanged ? (
+                                          <span className="text-3xs font-bold text-emerald-700">تحديث</span>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAiCatalogSuggestions([]);
+                                  setAiClassificationScope(null);
+                                }}
+                                disabled={aiApplyingCatalog}
+                                className="rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-3.5 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
+                              >
+                                إغلاق
+                              </button>
+                              <button
+                                type="button"
+                                disabled={aiApplyingCatalog || selectedCount === 0}
+                                onClick={handleApplyBatchCatalogCategories}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white px-4 py-1.5 text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>
+                                  {aiApplyingCatalog
+                                    ? "جاري حفظ التصنيفات..."
+                                    : `اعتماد وتطبيق المختار (${selectedCount})`}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* List of current products with option to delete & immediate low-stock warning badges */}
+                  {(() => {
+                    const catalogWithStock = products.map((prod) => ({
+                      prod,
+                      stockWarning: evaluateProductStockWarning(prod, {
+                        remainingInput: remainingInputs[prod.id],
+                        latestReportsMap: latestStockReportsByProduct,
+                        defaultThreshold: lowStockThreshold,
+                        combineSourcesForRep: true,
+                      }),
+                    }));
+                    const lowStockCatalogCount = catalogWithStock.filter((item) => item.stockWarning.isBelowThreshold).length;
+                    const visibleCatalogItems = showOnlyLowStockCatalog
+                      ? catalogWithStock.filter((item) => item.stockWarning.isBelowThreshold)
+                      : catalogWithStock;
+
+                    return (
+                      <div className="space-y-3 w-full">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xs">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-sm font-black text-slate-900">
+                              أصناف الكتالوج الحالية في التطبيق ({products.length})
+                            </h4>
+                            {lowStockCatalogCount > 0 && (
+                              <span
+                                data-testid="catalog-low-stock-alert-summary"
+                                className="inline-flex items-center gap-1 rounded-full bg-rose-100 border border-rose-300 px-2.5 py-0.5 text-3xs font-black text-rose-900"
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5 text-rose-600 animate-pulse" />
+                                <span>تنبيه المندوب: {lowStockCatalogCount} صنف دون الحد</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-3xs font-bold text-slate-700">
+                              <span>حد تنبيه المخزون (&lt;):</span>
+                              <input
+                                type="number"
+                                min="1"
+                                max="999"
+                                value={lowStockThreshold}
+                                onChange={(e) => setLowStockThreshold(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                className="w-12 rounded-lg border border-slate-300 bg-white px-1.5 py-0.5 text-center font-mono text-xs font-black text-rose-700 focus:border-teal-500 focus:outline-none"
+                                aria-label="حد تنبيه نقص المخزون"
+                              />
+                            </label>
+
+                            {lowStockCatalogCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowOnlyLowStockCatalog((prev) => !prev)}
+                                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-3xs font-black transition-all cursor-pointer ${
+                                  showOnlyLowStockCatalog
+                                    ? "bg-rose-600 text-white border-rose-700 shadow-xs"
+                                    : "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                                }`}
+                              >
+                                <AlertTriangle className="h-3 w-3" />
+                                <span>
+                                  {showOnlyLowStockCatalog
+                                    ? "عرض كل الأصناف"
+                                    : `تصفية المنخفض (${lowStockCatalogCount})`}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Mobile View: Full Width Product Cards */}
+                        <div className="grid grid-cols-1 gap-3 md:hidden w-full">
+                          {visibleCatalogItems.map(({ prod, stockWarning }, idx) => (
+                            <div
+                              key={`adm-mob-prod-${prod.id || 'p'}-${idx}`}
+                              className={`p-3.5 rounded-2xl border bg-white shadow-2xs space-y-2.5 w-full transition-colors ${
+                                stockWarning.severity === "critical"
+                                  ? "border-rose-400 bg-rose-50/20"
+                                  : stockWarning.severity === "warning"
+                                  ? "border-amber-400 bg-amber-50/20"
+                                  : "border-slate-200"
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-black text-slate-950 text-sm">{prod.name}</div>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                    <span
+                                      className="inline-flex items-center gap-1 text-3xs font-bold px-2 py-0.5 rounded-full border shadow-3xs"
+                                      style={{
+                                        backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
+                                        borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
+                                        color: getCategoryColor(prod.category, categoryColors),
+                                      }}
+                                    >
+                                      <span
+                                        className="w-1.5 h-1.5 rounded-full"
+                                        style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
+                                      />
+                                      {prod.category}
+                                    </span>
+                                    <StockWarningBadge evaluation={stockWarning} productId={prod.id} />
+                                  </div>
+                                </div>
+                                <div className="text-left shrink-0">
+                                  <div className="font-mono font-black text-teal-700 text-sm">{prod.price}</div>
+                                  <div className="text-3xs text-slate-400">للـ {prod.unit}</div>
+                                </div>
+                              </div>
+
+                              {stockWarning.isBelowThreshold && stockWarning.lowestReportEntity && (
+                                <div className="text-3xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-1.5 flex items-center gap-1.5">
+                                  <AlertTriangle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+                                  <span>
+                                    تنبيه فوري: رصيد منخفض في {stockWarning.lowestReportEntity}
+                                    {stockWarning.affectedEntitiesCount > 1
+                                      ? ` (+${stockWarning.affectedEntitiesCount - 1} منشآت أخرى)`
+                                      : ""}
+                                  </span>
+                                </div>
+                              )}
+
+                              {prod.description && (
+                                <p className="text-xs text-slate-600 bg-slate-50 p-2 rounded-xl border border-slate-100 leading-relaxed">
+                                  {prod.description}
+                                </p>
+                              )}
+
+                              <div className="flex items-center justify-between pt-1 border-t border-slate-100">
                                 {prod.bonus ? (
-                                  <span className="inline-block rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-2xs font-black text-amber-900">
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-2xs font-black text-amber-900">
                                     🎁 البونص {formatBonusDisplay(prod.bonus)}
                                   </span>
                                 ) : (
-                                  <span className="text-slate-300">-</span>
+                                  <span className="text-3xs text-slate-400">بدون بونص</span>
                                 )}
-                              </td>
-                              <td className="p-3 text-slate-500 max-w-xs truncate">{prod.description}</td>
-                              <td className="p-3 text-center">
-                                <button
-                                  onClick={() => handleDeleteProduct(prod.id, prod.name)}
-                                  className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 hover:text-rose-700 transition-colors"
-                                  title="حذف الصنف"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
-                              </td>
-                            </tr>
+
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleClassifySingleCatalogProduct(prod)}
+                                    disabled={aiSingleSuggestingId === prod.id}
+                                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
+                                    title="تحليل وتصنيف الصنف تلقائياً عبر Gemini AI"
+                                  >
+                                    <Sparkles className={`h-3.5 w-3.5 ${aiSingleSuggestingId === prod.id ? "animate-spin" : ""}`} />
+                                    <span>{aiSingleSuggestingId === prod.id ? "جاري..." : "تصنيف AI"}</span>
+                                  </button>
+
+                                  <button
+                                    onClick={() => handleDeleteProduct(prod.id, prod.name)}
+                                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 active:scale-95 transition-all"
+                                    title="حذف الصنف"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    <span>حذف الصنف</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
                           ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                        </div>
+
+                        {/* Desktop View: Full Responsive Table */}
+                        <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-200 w-full bg-white shadow-2xs">
+                          <table className="w-full text-right text-xs border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                                <th className="p-3">اسم الصنف وحالة المخزون</th>
+                                <th className="p-3">الفئة</th>
+                                <th className="p-3 text-center">السعر والوحدة</th>
+                                <th className="p-3 text-center">البونص 🎁</th>
+                                <th className="p-3">الوصف</th>
+                                <th className="p-3 text-center">إجراءات</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {visibleCatalogItems.map(({ prod, stockWarning }, idx) => (
+                                <tr
+                                  key={`adm-prod-${prod.id || 'p'}-${idx}`}
+                                  className={`transition-colors ${
+                                    stockWarning.severity === "critical"
+                                      ? "bg-rose-50/40 hover:bg-rose-50/70"
+                                      : stockWarning.severity === "warning"
+                                      ? "bg-amber-50/35 hover:bg-amber-50/60"
+                                      : "hover:bg-slate-50"
+                                  }`}
+                                >
+                                  <td className="p-3">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-bold text-slate-900">{prod.name}</span>
+                                      <StockWarningBadge evaluation={stockWarning} productId={prod.id} compact />
+                                    </div>
+                                    <div className="text-xs text-teal-700 font-medium mt-0.5">{prod.description}</div>
+                                  </td>
+                                  <td className="p-3 text-slate-600">
+                                    <span
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-3xs font-bold border shadow-3xs"
+                                      style={{
+                                        backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
+                                        borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
+                                        color: getCategoryColor(prod.category, categoryColors),
+                                      }}
+                                    >
+                                      <span
+                                        className="w-2 h-2 rounded-full"
+                                        style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
+                                      />
+                                      {prod.category}
+                                    </span>
+                                  </td>
+                                  <td className="p-3 text-center font-mono text-teal-700 font-bold">{prod.price} / {prod.unit}</td>
+                                  <td className="p-3 text-center">
+                                    {prod.bonus ? (
+                                      <span className="inline-block rounded-md bg-amber-100 border border-amber-300 px-2 py-0.5 text-2xs font-black text-amber-900">
+                                        🎁 البونص {formatBonusDisplay(prod.bonus)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-300">-</span>
+                                    )}
+                                  </td>
+                                  <td className="p-3 text-slate-500 max-w-xs truncate">{prod.description}</td>
+                                  <td className="p-3 text-center">
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleClassifySingleCatalogProduct(prod)}
+                                        disabled={aiSingleSuggestingId === prod.id}
+                                        className="rounded-lg p-2 text-indigo-600 hover:bg-indigo-50 hover:text-indigo-800 transition-colors cursor-pointer disabled:opacity-50"
+                                        title="تصنيف تلقائي عبر Gemini AI"
+                                      >
+                                        <Sparkles className={`h-4 w-4 ${aiSingleSuggestingId === prod.id ? "animate-spin" : ""}`} />
+                                      </button>
+                                      <button
+                                        onClick={() => handleDeleteProduct(prod.id, prod.name)}
+                                        className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 hover:text-rose-700 transition-colors"
+                                        title="حذف الصنف"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -6963,7 +10151,8 @@ export default function App() {
                     client.name.toLowerCase().includes(clientSearch.toLowerCase()) ||
                     client.entityName.toLowerCase().includes(clientSearch.toLowerCase()) ||
                     (client.location || "").toLowerCase().includes(clientSearch.toLowerCase()) ||
-                    (client.phone || "").toLowerCase().includes(clientSearch.toLowerCase());
+                    (client.phone || "").toLowerCase().includes(clientSearch.toLowerCase()) ||
+                    (client.email || "").toLowerCase().includes(clientSearch.toLowerCase());
                   
                   let matchesRole = true;
                   if (clientRoleFilter === "pharmacy") matchesRole = client.role === "pharmacy";
@@ -6977,6 +10166,32 @@ export default function App() {
 
                 return (
                   <div className="p-5 space-y-6">
+                    {/* Cloud Sync Notice when Admin logged in with phone/password instead of Google */}
+                    {isFirebaseConfigured &&
+                      (firestoreUsersDenied ||
+                        !auth?.currentUser ||
+                        auth.currentUser.isAnonymous ||
+                        !(auth.currentUser.email || "").toLowerCase().includes("belalalqaisi55")) && (
+                        <div className="rounded-2xl border border-amber-300 bg-amber-50/90 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+                          <div className="space-y-1">
+                            <h4 className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                              <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                              <span>تفعيل المزامنة السحابية لاستقبال تسجيلات الهواتف الأخرى</span>
+                            </h4>
+                            <p className="text-2xs text-amber-800 leading-relaxed">
+                              أنت متصل حالياً بالدخول المحلي برقم الهاتف. لجلب واعتماد الحسابات المسجلة من الأجهزة الأخرى عبر السحابة (خاصة على Vercel)، فعّل جلسة Google بحسابك <span className="font-mono font-bold">BelalAlqaisi55@gmail.com</span>.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleGoogleSignIn}
+                            className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 text-2xs font-bold shadow-xs transition-colors cursor-pointer"
+                          >
+                            <span>تفعيل بحساب Google</span>
+                          </button>
+                        </div>
+                      )}
+
                     {/* Security & Confirmation Settings Banner */}
                     <div className="rounded-2xl border border-teal-200 bg-gradient-to-l from-teal-50/80 via-white to-teal-50/40 p-4.5 shadow-2xs space-y-3.5">
                       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-teal-100/70 pb-3">
@@ -7092,6 +10307,19 @@ export default function App() {
                         >
                           {showImportForm ? <X className="h-4 w-4" /> : <FileSpreadsheet className="h-4 w-4" />}
                           {showImportForm ? "إغلاق الاستيراد" : "استيراد من إكسل (Excel)"}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusedPermissionUserId(null);
+                            setRepTab("permissions");
+                          }}
+                          className="flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 transition-all shadow-xs cursor-pointer"
+                          title="فتح واجهة إدارة أذونات المستخدمين لكل عميل"
+                        >
+                          <KeyRound className="h-4 w-4 text-teal-300" />
+                          <span>إدارة الأذونات</span>
                         </button>
 
                         {uniqueClients.length > 0 && (
@@ -7499,6 +10727,18 @@ export default function App() {
                                   {/* Actions */}
                                   <div className="flex items-center gap-1">
                                     <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFocusedPermissionUserId(client.id);
+                                        setRepTab("permissions");
+                                      }}
+                                      className="rounded-lg p-1.5 text-teal-700 bg-teal-50/70 hover:bg-teal-100 transition-colors cursor-pointer"
+                                      title="إدارة أذونات هذا المستخدم"
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                    </button>
+
+                                    <button
                                       onClick={() => setEditingClient({
                                         id: client.id,
                                         name: client.name || "",
@@ -7542,6 +10782,13 @@ export default function App() {
                                     <p className="text-2xs text-slate-500 flex items-center gap-1.5 font-mono">
                                       <Phone className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                                       <span className="dir-ltr">{client.phone}</span>
+                                    </p>
+                                  )}
+
+                                  {client.email && (
+                                    <p className="text-2xs text-slate-500 flex items-center gap-1.5 font-mono">
+                                      <Mail className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                      <span className="dir-ltr truncate">{client.email}</span>
                                     </p>
                                   )}
 
@@ -7979,10 +11226,26 @@ export default function App() {
                               required
                             >
                               <option value="">-- اختر منشأة --</option>
-                              {uniqueClients.map((c, idx) => (
-                                <option key={`sel2-cli-${c.id || 'c'}-${idx}`} value={c.id}>{c.entityName}</option>
-                              ))}
+                              {uniqueClients.map((c, idx) => {
+                                const targetedDisabled = c.permissions?.canReceiveTargetedNotifications === false;
+                                return (
+                                  <option key={`sel2-cli-${c.id || 'c'}-${idx}`} value={c.id}>
+                                    {c.entityName}{targetedDisabled ? " (الإشعارات الموجهة معطّلة)" : ""}
+                                  </option>
+                                );
+                              })}
                             </select>
+                            {(() => {
+                              const picked = uniqueClients.find((c) => c.id === newNotifForm.targetClientId);
+                              if (picked?.permissions?.canReceiveTargetedNotifications === false) {
+                                return (
+                                  <p className="text-3xs text-amber-700 font-bold mt-1">
+                                    ملاحظة: صلاحية الإشعارات الموجهة معطّلة حالياً لهذا العميل في لوحة الأذونات بالإعدادات.
+                                  </p>
+                                );
+                              }
+                              return null;
+                            })()}
                           </div>
                         )}
                       </div>
@@ -8042,11 +11305,11 @@ export default function App() {
                               </div>
 
                               <button
-                                onClick={() => handleDeleteNotification(notif.id)}
-                                className="opacity-40 group-hover:opacity-100 transition-opacity rounded-lg p-1.5 text-rose-500 hover:bg-rose-50 hover:text-rose-700 shrink-0"
-                                title="حذف هذا الإشعار"
+                                onClick={() => handleArchiveNotification(notif.id)}
+                                className="opacity-40 group-hover:opacity-100 transition-opacity rounded-lg p-1.5 text-indigo-500 hover:bg-indigo-50 hover:text-indigo-700 shrink-0"
+                                title="أرشفة هذا الإشعار"
                               >
-                                <Trash2 className="h-4 w-4" />
+                                <Archive className="h-4 w-4" />
                               </button>
                             </div>
                             <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-wrap">{notif.message}</p>
@@ -8080,7 +11343,7 @@ export default function App() {
 
               {repTab === "games" && (
                 <div className="p-6">
-                  <PharmaGames repAvatar={"/app-logo.png"} />
+                  <PharmaGames repAvatar={drProfileAvatar} />
                 </div>
               )}
 
@@ -8089,6 +11352,16 @@ export default function App() {
                   <GoogleChatTab
                     currentUser={user}
                     clients={uniqueClients}
+                  />
+                </div>
+              )}
+
+              {repTab === "docs" && (
+                <div className="p-3 sm:p-5">
+                  <GoogleDocsTab
+                    currentUser={user}
+                    products={products}
+                    agreements={agreements}
                   />
                 </div>
               )}
@@ -8113,19 +11386,62 @@ export default function App() {
               )}
 
               {repTab === "archive" && (
-                <div className="p-4 sm:p-5">
+                <div className="p-3 sm:p-5">
                   <AdminArchiveView
+                    isAdmin={true}
+                    isRep={true}
+                    adminName={user?.name || "د/ بلال القيسي"}
                     archivedOrders={orders.filter(o => o.isArchived)}
                     onArchiveOrder={(orderId) => handleArchiveOrder(orderId, true)}
                     onRestoreOrder={(orderId) => handleArchiveOrder(orderId, false)}
-                    onRestoreAllArchived={async () => {
-                      for (const o of orders.filter(o => o.isArchived)) {
-                        await handleArchiveOrder(o.id, false);
+                    onPermanentDeleteOrder={handlePermanentDeleteOrder}
+                    onClearAllArchived={handleClearAllArchived}
+                    onRestoreAllArchived={handleRestoreAllArchived}
+                    onArchiveAllCompleted={handleArchiveAllCompleted}
+                    onRestoreSuccess={async (itemType, restoredData) => {
+                      if (itemType === "order" && restoredData?.id) {
+                        const restoredOrder: Order = { ...restoredData, isArchived: false, archivedAt: undefined };
+                        setOrders((prev) => [restoredOrder, ...prev.filter((o) => o.id !== restoredOrder.id)]);
+                        await syncToFirebase("orders", "set", restoredOrder.id, { ...restoredOrder, archivedAt: null });
+                      } else if (itemType === "product" && restoredData?.id) {
+                        setProducts((prev) => [restoredData, ...prev.filter((p) => p.id !== restoredData.id)]);
+                        await syncToFirebase("products", "set", restoredData.id, restoredData);
+                      } else if (itemType === "client" && restoredData?.id) {
+                        unmarkClientsDeleted([restoredData.id, restoredData.phone]);
+                        setRegisteredUsers((prev) => [restoredData, ...prev.filter((u) => u.id !== restoredData.id)]);
+                        await syncToFirebase("users", "set", restoredData.id, restoredData);
                       }
+                    }}
+                    onNavigateToActiveOrders={() => setRepTab("orders")}
+                    onPrintOrder={handleOpenPrintInvoice}
+                    onExportCSV={(ordersToExport) => {
+                      downloadCSV(
+                        "أرشيف_الطلبيات_المعتمد.csv",
+                        ["رقم الطلب", "اسم العميل", "المنشأة", "الحالة", "تاريخ الإرسال", "تاريخ الأرشفة"],
+                        ordersToExport.map((o) => [
+                          o.id,
+                          o.clientName,
+                          o.entityName,
+                          o.status,
+                          new Date(o.createdAt).toLocaleString("ar-YE"),
+                          o.archivedAt ? new Date(o.archivedAt).toLocaleString("ar-YE") : "مؤرشف"
+                        ])
+                      );
+                    }}
+                    showToast={(msg, type) => {
+                      if (type === "error") showError(msg);
+                      else showSuccess(msg);
                     }}
                   />
                 </div>
               )}
+
+              {repTab === "status" && (
+                <div className="p-4 sm:p-5">
+                  <SystemStatus />
+                </div>
+              )}
+
 
 
 
@@ -8144,6 +11460,18 @@ export default function App() {
               {repTab === "exams" && (
                 <div className="p-4 sm:p-6 bg-white rounded-2xl border border-slate-200 shadow-2xs m-3">
                   <MedicalExamHub userRole="rep" />
+                </div>
+              )}
+
+              {repTab === "permissions" && (
+                <div className="m-3 rounded-2xl border border-slate-200 bg-white overflow-hidden">
+                  <PermissionsManager
+                    users={registeredUsers}
+                    onUpdateUserPermissions={handleUpdateUserPermissions}
+                    onRefreshUsers={() => fetchAllRegisteredUsers({ forcePrivileged: true })}
+                    focusedUserId={focusedPermissionUserId}
+                    onClearFocusedUser={() => setFocusedPermissionUserId(null)}
+                  />
                 </div>
               )}
 
@@ -8321,7 +11649,7 @@ export default function App() {
                           title="اضغط لعرض صورة وهوية د/ بلال القيسي بالكامل"
                         >
                           <img
-                            src={"/app-logo.png"}
+                            src={drProfileAvatar}
                             alt="د/ بلال القيسي"
                             className="h-16 w-16 sm:h-20 sm:w-20 rounded-full object-cover border-3 border-amber-400 shadow-xl shrink-0 ring-4 ring-amber-400/30 group-hover:scale-105 transition-transform"
                             referrerPolicy="no-referrer"
@@ -8664,7 +11992,10 @@ export default function App() {
                       {/* QR Code & Barcode Camera Scanner Button */}
                       <button
                         type="button"
-                        onClick={() => setIsQRScannerModalOpen(true)}
+                        onClick={() => {
+                          localStorage.setItem("scan_and_go_cv", "true");
+                          setIsQRScannerModalOpen(true);
+                        }}
                         className="rounded-lg bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white px-3 py-1 text-3xs font-black shadow-sm transition-all flex items-center gap-1.5 border border-teal-500 cursor-pointer animate-pulse hover:animate-none"
                         title="مسح باركود و QR ملصق الصنف بالكاميرا لإضافته فوراً للطلبية"
                         id="btn-scan-product-qr-sheet"
@@ -8725,20 +12056,54 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Micro Stats Counter Strip */}
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 text-4xs font-bold text-slate-500 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <span>📦 تم جردها: <strong className="text-teal-900 font-mono">{Object.values(remainingInputs).filter(v => v !== "").length}</strong></span>
-                      <span>🛒 أصناف بالطلبية: <strong className="text-indigo-900 font-mono">{Object.values(orderInputs).filter(v => Number(v) > 0).length}</strong></span>
-                      <span className="inline-flex items-center gap-1 text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                        <span>💾</span>
-                        <span>حفظ تلقائي مفعل (Auto-save)</span>
-                      </span>
-                    </div>
-                    <span className="text-amber-800 font-semibold hidden xs:inline">
-                      💡 احتساب البونص وتخفيض السعر الصافي تلقائياً مع كل كمية
-                    </span>
-                  </div>
+                  {/* Micro Stats Counter Strip & Client-Side Low-Stock Threshold */}
+                  {(() => {
+                    const lowStockCardsCount = filteredProducts.filter((p) =>
+                      evaluateProductStockWarning(p, {
+                        remainingInput: remainingInputs[p.id],
+                        latestReportsMap: latestStockReportsByProduct,
+                        defaultThreshold: lowStockThreshold,
+                        combineSourcesForRep: false,
+                      }).isBelowThreshold
+                    ).length;
+
+                    return (
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 text-4xs font-bold text-slate-500 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span>📦 تم جردها: <strong className="text-teal-900 font-mono">{Object.values(remainingInputs).filter(v => v !== "").length}</strong></span>
+                          <span>🛒 أصناف بالطلبية: <strong className="text-indigo-900 font-mono">{Object.values(orderInputs).filter(v => Number(v) > 0).length}</strong></span>
+                          {lowStockCardsCount > 0 && (
+                            <span
+                              data-testid="product-cards-low-stock-counter"
+                              className="inline-flex items-center gap-1 text-rose-900 bg-rose-100 px-1.5 py-0.5 rounded border border-rose-300 font-black"
+                            >
+                              <AlertTriangle className="h-3 w-3 text-rose-600 animate-pulse" />
+                              <span>تحت الحد ({lowStockCardsCount})</span>
+                            </span>
+                          )}
+                          <label className="inline-flex items-center gap-1 text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">
+                            <span>حد التنبيه (&lt;):</span>
+                            <input
+                              type="number"
+                              min="1"
+                              max="999"
+                              value={lowStockThreshold}
+                              onChange={(e) => setLowStockThreshold(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                              className="w-9 rounded border border-slate-300 bg-white px-1 text-center font-mono font-black text-rose-700 focus:border-teal-500 focus:outline-none"
+                              aria-label="حد تنبيه نقص المخزون على البطاقات"
+                            />
+                          </label>
+                          <span className="inline-flex items-center gap-1 text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                            <span>💾</span>
+                            <span>حفظ تلقائي مفعل (Auto-save)</span>
+                          </span>
+                        </div>
+                        <span className="text-amber-800 font-semibold hidden xs:inline">
+                          💡 احتساب البونص وتخفيض السعر الصافي تلقائياً مع كل كمية
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* VIEW 1: ULTRA-COMPACT CARDS VIEW (Multi-Column Grid for Phones & Desktops) */}
@@ -8757,7 +12122,13 @@ export default function App() {
                         {filteredProducts.map((prod, index) => {
                           const remainingVal = remainingInputs[prod.id] || "";
                           const orderVal = orderInputs[prod.id] || "";
-                          const isLowStock = remainingVal !== "" && Number(remainingVal) <= 5;
+                          const stockWarning = evaluateProductStockWarning(prod, {
+                            remainingInput: remainingVal,
+                            latestReportsMap: latestStockReportsByProduct,
+                            defaultThreshold: lowStockThreshold,
+                            combineSourcesForRep: false,
+                          });
+                          const isLowStock = stockWarning.isBelowThreshold;
                           const hasOrder = orderVal !== "" && Number(orderVal) > 0;
                           const orderQty = Number(orderVal) || 0;
                           const netCalc = calculateNetPrice(prod.price, prod.bonus);
@@ -8767,10 +12138,12 @@ export default function App() {
                             <div
                               key={`compact-card-${prod.id || 'p'}-${index}`}
                               className={`rounded-xl border transition-all bg-white p-2 sm:p-2.5 shadow-2xs flex flex-col justify-between space-y-1.5 hover:shadow-xs relative overflow-hidden ${
-                                hasOrder
-                                  ? "border-indigo-400 ring-1 ring-indigo-200 bg-indigo-50/15"
+                                stockWarning.severity === "critical"
+                                  ? "border-rose-400 ring-1 ring-rose-200 bg-rose-50/15"
                                   : isLowStock
-                                  ? "border-rose-300 bg-rose-50/10"
+                                  ? "border-amber-400 ring-1 ring-amber-200 bg-amber-50/15"
+                                  : hasOrder
+                                  ? "border-indigo-400 ring-1 ring-indigo-200 bg-indigo-50/15"
                                   : "border-slate-200 hover:border-teal-300"
                               }`}
                             >
@@ -8802,6 +12175,15 @@ export default function App() {
                                   {prod.name}
                                 </h4>
 
+                                {isLowStock && (
+                                  <StockWarningBadge
+                                    evaluation={stockWarning}
+                                    productId={prod.id}
+                                    compact
+                                    className="w-full justify-center"
+                                  />
+                                )}
+
                                 <div className="flex items-center justify-between text-3xs pt-0.5 border-t border-slate-100">
                                   <span className="font-mono font-black text-teal-700">
                                     {prod.price}
@@ -8827,37 +12209,41 @@ export default function App() {
                                   <span className="text-4xs font-bold text-teal-950 shrink-0">
                                     الجرد 📦:
                                   </span>
-                                  <div className="flex items-center gap-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUpdateRemaining(prod.id, -1)}
-                                      className="h-5 w-5 rounded bg-white hover:bg-teal-100 text-teal-900 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer border border-teal-200 shadow-2xs"
-                                    >
-                                      -
-                                    </button>
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      placeholder="0"
-                                      value={remainingVal}
-                                      onChange={(e) => setRemainingInputs({
-                                        ...remainingInputs,
-                                        [prod.id]: e.target.value
-                                      })}
-                                      className={`w-7 h-5 rounded border text-center font-mono font-bold text-3xs focus:outline-none ${
-                                        isLowStock
-                                          ? "border-rose-300 bg-rose-50 text-rose-800"
-                                          : "border-slate-200 bg-white text-slate-900"
-                                      }`}
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUpdateRemaining(prod.id, 1)}
-                                      className="h-5 w-5 rounded bg-teal-700 hover:bg-teal-800 text-white font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer shadow-2xs"
-                                    >
-                                      +
-                                    </button>
-                                  </div>
+                                  {user?.role !== "rep" && user?.role !== "admin" && user?.permissions?.canAccessStockReports === false ? (
+                                    <span className="text-4xs font-bold text-slate-400">مقيّد من المسؤول</span>
+                                  ) : (
+                                    <div className="flex items-center gap-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdateRemaining(prod.id, -1)}
+                                        className="h-5 w-5 rounded bg-white hover:bg-teal-100 text-teal-900 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer border border-teal-200 shadow-2xs"
+                                      >
+                                        -
+                                      </button>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        placeholder="0"
+                                        value={remainingVal}
+                                        onChange={(e) => setRemainingInputs({
+                                          ...remainingInputs,
+                                          [prod.id]: e.target.value
+                                        })}
+                                        className={`w-7 h-5 rounded border text-center font-mono font-bold text-3xs focus:outline-none ${
+                                          isLowStock
+                                            ? "border-rose-300 bg-rose-50 text-rose-800"
+                                            : "border-slate-200 bg-white text-slate-900"
+                                        }`}
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdateRemaining(prod.id, 1)}
+                                        className="h-5 w-5 rounded bg-teal-700 hover:bg-teal-800 text-white font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer shadow-2xs"
+                                      >
+                                        +
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
 
                                 {/* Order Stepper (الطلب) */}
@@ -9007,7 +12393,13 @@ export default function App() {
                               filteredProducts.map((prod, index) => {
                                 const remainingVal = remainingInputs[prod.id] || "";
                                 const orderVal = orderInputs[prod.id] || "";
-                                const isLowStock = remainingVal !== "" && Number(remainingVal) <= 5;
+                                const stockWarning = evaluateProductStockWarning(prod, {
+                                  remainingInput: remainingVal,
+                                  latestReportsMap: latestStockReportsByProduct,
+                                  defaultThreshold: lowStockThreshold,
+                                  combineSourcesForRep: false,
+                                });
+                                const isLowStock = stockWarning.isBelowThreshold;
                                 const hasOrder = orderVal !== "" && Number(orderVal) > 0;
                                 const netCalc = calculateNetPrice(prod.price, prod.bonus);
                                 const isSelected = selectedProductIds.includes(prod.id);
@@ -9016,7 +12408,15 @@ export default function App() {
                                   <tr 
                                     key={`dense-table-row-${prod.id || 'p'}-${index}`} 
                                     className={`transition-colors hover:bg-teal-50/20 ${
-                                      isSelected ? "bg-amber-50/40" : hasOrder ? "bg-indigo-50/20" : isLowStock ? "bg-rose-50/15" : ""
+                                      isSelected
+                                        ? "bg-amber-50/40"
+                                        : stockWarning.severity === "critical"
+                                        ? "bg-rose-50/25"
+                                        : isLowStock
+                                        ? "bg-amber-50/20"
+                                        : hasOrder
+                                        ? "bg-indigo-50/20"
+                                        : ""
                                     }`}
                                   >
                                     {/* Checkbox */}
@@ -9037,20 +12437,23 @@ export default function App() {
                                         <div className="font-black text-slate-900 text-3xs sm:text-xs leading-snug break-words">
                                           {prod.name}
                                         </div>
-                                        <span
-                                          className="text-4xs font-bold px-1 rounded border shadow-3xs inline-flex items-center gap-0.5"
-                                          style={{
-                                            backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
-                                            borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
-                                            color: getCategoryColor(prod.category, categoryColors),
-                                          }}
-                                        >
+                                        <div className="flex flex-wrap items-center gap-1 mt-0.5">
                                           <span
-                                            className="w-1 h-1 rounded-full shrink-0"
-                                            style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
-                                          />
-                                          {prod.category}
-                                        </span>
+                                            className="text-4xs font-bold px-1 rounded border shadow-3xs inline-flex items-center gap-0.5"
+                                            style={{
+                                              backgroundColor: `${getCategoryColor(prod.category, categoryColors)}15`,
+                                              borderColor: `${getCategoryColor(prod.category, categoryColors)}40`,
+                                              color: getCategoryColor(prod.category, categoryColors),
+                                            }}
+                                          >
+                                            <span
+                                              className="w-1 h-1 rounded-full shrink-0"
+                                              style={{ backgroundColor: getCategoryColor(prod.category, categoryColors) }}
+                                            />
+                                            {prod.category}
+                                          </span>
+                                          <StockWarningBadge evaluation={stockWarning} productId={prod.id} compact />
+                                        </div>
                                       </div>
                                     </div>
                                   </td>
@@ -9073,37 +12476,41 @@ export default function App() {
 
                                   {/* 3. الجرد */}
                                   <td className="p-1 sm:p-1.5 border-l border-slate-100 align-middle text-center bg-teal-50/10">
-                                    <div className="flex items-center justify-center gap-0.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleUpdateRemaining(prod.id, -1)}
-                                        className="h-5 w-4 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer"
-                                      >
-                                        -
-                                      </button>
-                                      <input
-                                        type="number"
-                                        min="0"
-                                        placeholder="0"
-                                        value={remainingVal}
-                                        onChange={(e) => setRemainingInputs({
-                                          ...remainingInputs,
-                                          [prod.id]: e.target.value
-                                        })}
-                                        className={`w-9 sm:w-11 h-6 rounded border text-center font-mono font-black text-3xs sm:text-xs focus:outline-none ${
-                                          isLowStock 
-                                            ? "border-rose-300 bg-rose-50 text-rose-800 font-extrabold"
-                                            : "border-slate-200 bg-white text-slate-900 focus:border-teal-500"
-                                        }`}
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => handleUpdateRemaining(prod.id, 1)}
-                                        className="h-5 w-4 rounded bg-teal-100 hover:bg-teal-200 text-teal-800 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer"
-                                      >
-                                        +
-                                      </button>
-                                    </div>
+                                    {user?.role !== "rep" && user?.role !== "admin" && user?.permissions?.canAccessStockReports === false ? (
+                                      <span className="text-4xs font-bold text-slate-400">مقيّد</span>
+                                    ) : (
+                                      <div className="flex items-center justify-center gap-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleUpdateRemaining(prod.id, -1)}
+                                          className="h-5 w-4 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer"
+                                        >
+                                          -
+                                        </button>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          placeholder="0"
+                                          value={remainingVal}
+                                          onChange={(e) => setRemainingInputs({
+                                            ...remainingInputs,
+                                            [prod.id]: e.target.value
+                                          })}
+                                          className={`w-9 sm:w-11 h-6 rounded border text-center font-mono font-black text-3xs sm:text-xs focus:outline-none ${
+                                            isLowStock 
+                                              ? "border-rose-300 bg-rose-50 text-rose-800 font-extrabold"
+                                              : "border-slate-200 bg-white text-slate-900 focus:border-teal-500"
+                                          }`}
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => handleUpdateRemaining(prod.id, 1)}
+                                          className="h-5 w-4 rounded bg-teal-100 hover:bg-teal-200 text-teal-800 font-bold active:scale-95 text-xs flex items-center justify-center cursor-pointer"
+                                        >
+                                          +
+                                        </button>
+                                      </div>
+                                    )}
                                   </td>
 
                                   {/* 4. الطلب */}
@@ -9328,7 +12735,7 @@ export default function App() {
                       <ShoppingCart className="h-5 w-5 text-teal-600" />
                       <span>سلة الطلبيات وكشوفات الجرد المسجلة</span>
                     </div>
-                    {orders.length > 0 && (
+                    {orders.length > 0 && user?.permissions?.canExportReports !== false && (
                       <button
                         onClick={handleExportOrdersCSV}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-teal-50 border border-teal-200 text-teal-800 px-2.5 py-1 text-2xs font-bold"
@@ -9584,7 +12991,7 @@ export default function App() {
                 >
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <h3 className="text-sm font-bold text-slate-900">سجل طلبياتي المرسلة للمندوب</h3>
-                    {orders.length > 0 && (
+                    {orders.length > 0 && user?.permissions?.canExportReports !== false && (
                       <button
                         onClick={handleExportOrdersCSV}
                         className="inline-flex items-center gap-2 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-800 hover:bg-teal-100 px-3 py-1 text-2xs font-bold transition-all shadow-2xs"
@@ -9656,15 +13063,17 @@ export default function App() {
                       ))}
 
                       {/* Export CSV Button at Bottom */}
-                      <div className="pt-2 border-t border-slate-100 flex justify-end">
-                        <button
-                          onClick={handleExportOrdersCSV}
-                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-2 text-2xs font-bold transition-all shadow-sm active:scale-[0.98]"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>تصدير سجل الطلبيات الحالية إلى ملف CSV (Excel) 📥</span>
-                        </button>
-                      </div>
+                      {user?.permissions?.canExportReports !== false && (
+                        <div className="pt-2 border-t border-slate-100 flex justify-end">
+                          <button
+                            onClick={handleExportOrdersCSV}
+                            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-2 text-2xs font-bold transition-all shadow-sm active:scale-[0.98]"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>تصدير سجل الطلبيات الحالية إلى ملف CSV (Excel) 📥</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </motion.div>
@@ -9679,59 +13088,73 @@ export default function App() {
                   exit={{ opacity: 0, y: -15 }}
                   className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs space-y-3"
                 >
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <h3 className="text-sm font-bold text-slate-900">سجل عمليات جرد المخزون التي أبلغت عنها</h3>
-                    {stockReports.length > 0 && (
-                      <button
-                        onClick={handleExportStockReportsCSV}
-                        className="inline-flex items-center gap-2 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-800 hover:bg-teal-100 px-3 py-1 text-2xs font-bold transition-all shadow-2xs"
-                      >
-                        <Download className="h-3.5 w-3.5 text-teal-600" />
-                        <span>تصدير CSV / Excel</span>
-                      </button>
-                    )}
-                  </div>
-                  {stockReports.length === 0 ? (
-                    <div className="p-8 text-center text-slate-500">
-                      <FileSpreadsheet className="mx-auto h-10 w-10 text-slate-300 mb-2" />
-                      لا توجد عمليات جرد سابقة محفوظة في حساب منشأتك.
+                  {user?.permissions?.canAccessStockReports === false ? (
+                    <div className="p-8 text-center text-slate-500 space-y-2">
+                      <Lock className="mx-auto h-10 w-10 text-amber-500 mb-2" />
+                      <h3 className="text-sm font-black text-slate-800">الوصول إلى تقارير الجرد مقيّد</h3>
+                      <p className="text-xs text-slate-500 max-w-md mx-auto">
+                        تم تعطيل صلاحية الوصول لكشوفات وتقارير الجرد لهذا الحساب من قبل المندوب د/ بلال القيسي.
+                      </p>
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      <div className="overflow-x-auto rounded-xl border border-slate-200">
-                        <table className="w-full text-right text-xs">
-                          <thead>
-                            <tr className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
-                              <th className="p-2.5">الصنف الدوائي</th>
-                              <th className="p-2.5 text-center">الكمية المتبقية</th>
-                              <th className="p-2.5 text-left">تاريخ الإبلاغ للجرد</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {stockReports.map((report, idx) => (
-                              <tr key={`st-rep-${report.id || 'sr'}-${idx}`} className="hover:bg-slate-50">
-                                <td className="p-2.5 font-bold text-slate-900">{report.productName}</td>
-                                <td className="p-2.5 text-center font-mono font-bold text-teal-700 bg-teal-50/40 rounded">{report.remainingQty}</td>
-                                <td className="p-2.5 text-left text-slate-400 font-mono">
-                                  {new Date(report.reportedAt).toLocaleString("ar-YE")}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                    <>
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <h3 className="text-sm font-bold text-slate-900">سجل عمليات جرد المخزون التي أبلغت عنها</h3>
+                        {stockReports.length > 0 && user?.permissions?.canExportReports !== false && (
+                          <button
+                            onClick={handleExportStockReportsCSV}
+                            className="inline-flex items-center gap-2 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-800 hover:bg-teal-100 px-3 py-1 text-2xs font-bold transition-all shadow-2xs"
+                          >
+                            <Download className="h-3.5 w-3.5 text-teal-600" />
+                            <span>تصدير CSV / Excel</span>
+                          </button>
+                        )}
                       </div>
+                      {stockReports.length === 0 ? (
+                        <div className="p-8 text-center text-slate-500">
+                          <FileSpreadsheet className="mx-auto h-10 w-10 text-slate-300 mb-2" />
+                          لا توجد عمليات جرد سابقة محفوظة في حساب منشأتك.
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="overflow-x-auto rounded-xl border border-slate-200">
+                            <table className="w-full text-right text-xs">
+                              <thead>
+                                <tr className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                                  <th className="p-2.5">الصنف الدوائي</th>
+                                  <th className="p-2.5 text-center">الكمية المتبقية</th>
+                                  <th className="p-2.5 text-left">تاريخ الإبلاغ للجرد</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {stockReports.map((report, idx) => (
+                                  <tr key={`st-rep-${report.id || 'sr'}-${idx}`} className="hover:bg-slate-50">
+                                    <td className="p-2.5 font-bold text-slate-900">{report.productName}</td>
+                                    <td className="p-2.5 text-center font-mono font-bold text-teal-700 bg-teal-50/40 rounded">{report.remainingQty}</td>
+                                    <td className="p-2.5 text-left text-slate-400 font-mono">
+                                      {new Date(report.reportedAt).toLocaleString("ar-YE")}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
 
-                      {/* Export CSV Button at Bottom */}
-                      <div className="pt-2 border-t border-slate-100 flex justify-end">
-                        <button
-                          onClick={handleExportStockReportsCSV}
-                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-2 text-2xs font-bold transition-all shadow-sm active:scale-[0.98]"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>تصدير سجل جرد المخزون إلى ملف CSV (Excel) 📥</span>
-                        </button>
-                      </div>
-                    </div>
+                          {/* Export CSV Button at Bottom */}
+                          {user?.permissions?.canExportReports !== false && (
+                            <div className="pt-2 border-t border-slate-100 flex justify-end">
+                              <button
+                                onClick={handleExportStockReportsCSV}
+                                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 text-white hover:bg-teal-700 px-3.5 py-2 text-2xs font-bold transition-all shadow-sm active:scale-[0.98]"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>تصدير سجل جرد المخزون إلى ملف CSV (Excel) 📥</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </motion.div>
               )}
@@ -9745,77 +13168,89 @@ export default function App() {
                   exit={{ opacity: 0, y: -15 }}
                   className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs space-y-3"
                 >
-                  <div className="flex items-center gap-2">
-                    <ClipboardList className="h-5 w-5 text-teal-600" />
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900">سجل زيارات المندوب والاتفاقات المتبادلة</h3>
-                      <p className="text-3xs text-slate-500">يعرض هذا السجل التواريخ والتفاهمات التي تم التوصل إليها خلال زيارة المندوب لمنشأتك</p>
-                    </div>
-                  </div>
-
-                  {visits.length === 0 ? (
-                    <div className="p-8 text-center text-slate-500">
-                      <ClipboardList className="mx-auto h-10 w-10 text-slate-300 mb-2" />
-                      لا توجد تقارير زيارة مسجلة لمنشأتك حالياً من قبل المندوب.
+                  {user?.permissions?.canViewVisits === false ? (
+                    <div className="p-8 text-center text-slate-500 space-y-2">
+                      <Lock className="mx-auto h-10 w-10 text-amber-500 mb-2" />
+                      <h3 className="text-sm font-black text-slate-800">الوصول إلى سجل الزيارات الميدانية مقيّد</h3>
+                      <p className="text-xs text-slate-500 max-w-md mx-auto">
+                        تم تعطيل صلاحية عرض سجل الزيارات الميدانية لهذا الحساب من قبل المندوب د/ بلال القيسي.
+                      </p>
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      {visits.map((visit, visitIdx) => (
-                        <div key={`vst-${visit.id || 'v'}-${visitIdx}`} className="rounded-xl border border-slate-100 bg-slate-50 p-3.5 space-y-3">
-                          <div className="flex items-center justify-between border-b border-slate-200/60 pb-2">
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold text-slate-900 text-xs font-mono">تاريخ الزيارة: {visit.visitDate}</span>
-                              <span className="text-3xs text-slate-300">|</span>
-                              <span className="text-2xs text-slate-500">الزائر: المندوب الطبي ({visit.clientName})</span>
-                            </div>
-                            <span className="inline-flex items-center gap-1 rounded-full bg-teal-100 px-2 py-0.5 text-4xs font-bold text-teal-800">
-                              <Sparkles className="h-3 w-3" />
-                              ملخص ذكي
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            <div>
-                              <span className="text-3xs font-bold text-slate-400 block mb-1">ملخص مخرجات الزيارة:</span>
-                              <p className="text-xs text-slate-800 leading-relaxed bg-white p-3 rounded-lg border border-slate-100 font-medium whitespace-pre-line">
-                                {visit.summary || visit.notes || "لا يوجد ملخص مكتوب."}
-                              </p>
-                            </div>
-
-                            <div className="space-y-1.5">
-                              <span className="text-3xs font-bold text-slate-400 block mb-1">قائمة متابعة الالتزامات والمهام:</span>
-                              {!visit.tasks || visit.tasks.length === 0 ? (
-                                <div className="text-xs text-slate-400 italic">لا توجد مهام متابعة معينة لهذه الزيارة.</div>
-                              ) : (
-                                <div className="space-y-1.5">
-                                  {visit.tasks.map((task, taskIdx) => (
-                                    <div
-                                      key={`vtask-${visit.id || 'v'}-${visitIdx}-${task.id || 't'}-${taskIdx}`}
-                                      onClick={() => handleToggleTask(visit.id, task.id)}
-                                      className="flex items-start gap-2 p-1.5 bg-white rounded-lg border border-slate-100 hover:bg-slate-50 transition-all cursor-pointer"
-                                    >
-                                      <button
-                                        type="button"
-                                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors mt-0.5 ${
-                                          task.completed ? "border-teal-500 bg-teal-500 text-white" : "border-slate-300 bg-white"
-                                        }`}
-                                      >
-                                        {task.completed && <Check className="h-3 w-3 stroke-[3]" />}
-                                      </button>
-                                      <span className={`text-xs font-semibold transition-all ${
-                                        task.completed ? "text-slate-400 line-through" : "text-slate-700"
-                                      }`}>
-                                        {task.taskText}
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          </div>
+                    <>
+                      <div className="flex items-center gap-2">
+                        <ClipboardList className="h-5 w-5 text-teal-600" />
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">سجل زيارات المندوب والاتفاقات المتبادلة</h3>
+                          <p className="text-3xs text-slate-500">يعرض هذا السجل التواريخ والتفاهمات التي تم التوصل إليها خلال زيارة المندوب لمنشأتك</p>
                         </div>
-                      ))}
-                    </div>
+                      </div>
+
+                      {visits.length === 0 ? (
+                        <div className="p-8 text-center text-slate-500">
+                          <ClipboardList className="mx-auto h-10 w-10 text-slate-300 mb-2" />
+                          لا توجد تقارير زيارة مسجلة لمنشأتك حالياً من قبل المندوب.
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {visits.map((visit, visitIdx) => (
+                            <div key={`vst-${visit.id || 'v'}-${visitIdx}`} className="rounded-xl border border-slate-100 bg-slate-50 p-3.5 space-y-3">
+                              <div className="flex items-center justify-between border-b border-slate-200/60 pb-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-slate-900 text-xs font-mono">تاريخ الزيارة: {visit.visitDate}</span>
+                                  <span className="text-3xs text-slate-300">|</span>
+                                  <span className="text-2xs text-slate-500">الزائر: المندوب الطبي ({visit.clientName})</span>
+                                </div>
+                                <span className="inline-flex items-center gap-1 rounded-full bg-teal-100 px-2 py-0.5 text-4xs font-bold text-teal-800">
+                                  <Sparkles className="h-3 w-3" />
+                                  ملخص ذكي
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                  <span className="text-3xs font-bold text-slate-400 block mb-1">ملخص مخرجات الزيارة:</span>
+                                  <p className="text-xs text-slate-800 leading-relaxed bg-white p-3 rounded-lg border border-slate-100 font-medium whitespace-pre-line">
+                                    {visit.summary || visit.notes || "لا يوجد ملخص مكتوب."}
+                                  </p>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                  <span className="text-3xs font-bold text-slate-400 block mb-1">قائمة متابعة الالتزامات والمهام:</span>
+                                  {!visit.tasks || visit.tasks.length === 0 ? (
+                                    <div className="text-xs text-slate-400 italic">لا توجد مهام متابعة معينة لهذه الزيارة.</div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      {visit.tasks.map((task, taskIdx) => (
+                                        <div
+                                          key={`vtask-${visit.id || 'v'}-${visitIdx}-${task.id || 't'}-${taskIdx}`}
+                                          onClick={() => handleToggleTask(visit.id, task.id)}
+                                          className="flex items-start gap-2 p-1.5 bg-white rounded-lg border border-slate-100 hover:bg-slate-50 transition-all cursor-pointer"
+                                        >
+                                          <button
+                                            type="button"
+                                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors mt-0.5 ${
+                                              task.completed ? "border-teal-500 bg-teal-500 text-white" : "border-slate-300 bg-white"
+                                            }`}
+                                          >
+                                            {task.completed && <Check className="h-3 w-3 stroke-[3]" />}
+                                          </button>
+                                          <span className={`text-xs font-semibold transition-all ${
+                                            task.completed ? "text-slate-400 line-through" : "text-slate-700"
+                                          }`}>
+                                            {task.taskText}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
                   )}
                 </motion.div>
               )}
@@ -9855,32 +13290,44 @@ export default function App() {
                     </div>
                   </div>
 
-                  {notifications.length === 0 ? (
-                    <div className="p-8 text-center text-slate-500">
-                      <Bell className="mx-auto h-10 w-10 text-slate-300 mb-2" />
-                      لا توجد إشعارات أو تعاميم موجهة لمنشأتك حالياً.
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {notifications.map((notif, idx) => (
-                        <div key={`cnotif-${notif.id || 'n'}-${idx}`} className="rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-2">
-                          <div className="flex items-center justify-between flex-wrap gap-2">
-                            <span className={`rounded-full px-2.5 py-0.5 text-3xs font-bold ${
-                              notif.type === "broadcast" ? "bg-amber-100 text-amber-800" : "bg-teal-100 text-teal-800"
-                            }`}>
-                              {notif.type === "broadcast" ? "📣 تعميم عام" : "🎯 تنبيه خاص"}
-                            </span>
-                            <span className="text-3xs text-slate-400 font-mono">
-                              {new Date(notif.createdAt).toLocaleString("ar-YE")}
-                            </span>
-                          </div>
-
-                          <h4 className="font-bold text-slate-950 text-xs sm:text-sm">{notif.title}</h4>
-                          <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-wrap">{notif.message}</p>
-                        </div>
-                      ))}
+                  {user?.permissions?.canReceiveTargetedNotifications === false && (
+                    <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-2xs font-bold text-amber-800">
+                      <Lock className="h-4 w-4 shrink-0 text-amber-600" />
+                      <span>التنبيهات الخاصة الموجهة معطّلة لهذا الحساب من قِبل المندوب — تظهر التعاميم العامة فقط.</span>
                     </div>
                   )}
+
+                  {(() => {
+                    const visibleNotifications = notifications.filter(
+                      (n) => n.type === "broadcast" || user?.permissions?.canReceiveTargetedNotifications !== false
+                    );
+                    return visibleNotifications.length === 0 ? (
+                      <div className="p-8 text-center text-slate-500">
+                        <Bell className="mx-auto h-10 w-10 text-slate-300 mb-2" />
+                        لا توجد إشعارات أو تعاميم موجهة لمنشأتك حالياً.
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {visibleNotifications.map((notif, idx) => (
+                          <div key={`cnotif-${notif.id || 'n'}-${idx}`} className="rounded-xl border border-slate-100 bg-slate-50 p-3 space-y-2">
+                            <div className="flex items-center justify-between flex-wrap gap-2">
+                              <span className={`rounded-full px-2.5 py-0.5 text-3xs font-bold ${
+                                notif.type === "broadcast" ? "bg-amber-100 text-amber-800" : "bg-teal-100 text-teal-800"
+                              }`}>
+                                {notif.type === "broadcast" ? "📣 تعميم عام" : "🎯 تنبيه خاص"}
+                              </span>
+                              <span className="text-3xs text-slate-400 font-mono">
+                                {new Date(notif.createdAt).toLocaleString("ar-YE")}
+                              </span>
+                            </div>
+
+                            <h4 className="font-bold text-slate-950 text-xs sm:text-sm">{notif.title}</h4>
+                            <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-wrap">{notif.message}</p>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </motion.div>
               )}
 
@@ -9904,14 +13351,24 @@ export default function App() {
                   exit={{ opacity: 0, y: -15 }}
                   className="space-y-4"
                 >
-                  <AgreementsManager
-                    agreements={agreements}
-                    clients={registeredUsers}
-                    currentUser={user}
-                    onSaveAgreement={handleSaveAgreement}
-                    onDeleteAgreement={handleDeleteAgreement}
-                    isAdmin={false}
-                  />
+                  {user?.permissions?.canViewAgreements === false ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-slate-500 shadow-2xs space-y-2">
+                      <Lock className="mx-auto h-10 w-10 text-amber-500 mb-2" />
+                      <h3 className="text-sm font-black text-slate-800">الوصول إلى الاتفاقيات والبونص مقيّد</h3>
+                      <p className="text-xs text-slate-500 max-w-md mx-auto">
+                        تم تعطيل صلاحية الاطلاع على الاتفاقيات والبونص لهذا الحساب من قبل المندوب د/ بلال القيسي.
+                      </p>
+                    </div>
+                  ) : (
+                    <AgreementsManager
+                      agreements={agreements}
+                      clients={registeredUsers}
+                      currentUser={user}
+                      onSaveAgreement={handleSaveAgreement}
+                      onDeleteAgreement={handleDeleteAgreement}
+                      isAdmin={false}
+                    />
+                  )}
                 </motion.div>
               )}
 
@@ -9923,7 +13380,7 @@ export default function App() {
                   exit={{ opacity: 0, y: -15 }}
                   className="flex-1 flex flex-col min-h-0 overflow-y-auto"
                 >
-                  <PharmaGames repAvatar={"/app-logo.png"} />
+                  <PharmaGames repAvatar={drProfileAvatar} />
                 </motion.div>
               )}
 
@@ -9938,6 +13395,22 @@ export default function App() {
                   <GoogleChatTab
                     currentUser={user}
                     clients={uniqueClients}
+                  />
+                </motion.div>
+              )}
+
+              {activeTab === "docs" && (
+                <motion.div
+                  key="client-tab-docs"
+                  initial={{ opacity: 0, y: 15 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -15 }}
+                  className="space-y-4"
+                >
+                  <GoogleDocsTab
+                    currentUser={user}
+                    products={products}
+                    agreements={agreements}
                   />
                 </motion.div>
               )}
@@ -10173,7 +13646,7 @@ export default function App() {
         onClose={() => setIsDeviceContactsModalOpen(false)}
         onImportBatch={handleImportDeviceContactsBatch}
         onSelectSingle={handleSelectSingleContactForForm}
-        existingPhones={new Set(registeredUsers.map(u => u.phone))}
+        existingPhones={new Set(registeredUsers.map(u => u.phone).filter((p): p is string => Boolean(p)))}
       />
 
       {/* Hardware & Battery Device Info Modal */}
@@ -10226,7 +13699,7 @@ export default function App() {
         onClose={() => setIsPromoVideoOpen(false)}
         repName="د/ بلال القيسي"
         repPhone="+967776600049"
-        repAvatar={"/app-logo.png"}
+        repAvatar={drProfileAvatar}
         products={products.length > 0 ? products : DEFAULT_PRODUCTS}
         onOpenGames={() => {
           setActiveTab("games");
@@ -10315,7 +13788,7 @@ export default function App() {
               {/* Full HD Official Image */}
               <div className="relative bg-gradient-to-b from-slate-950 via-slate-900 to-teal-950 p-4 flex flex-col items-center justify-center overflow-hidden">
                 <img
-                  src={"/app-logo.png"}
+                  src={drProfileAvatar}
                   alt="د/ بلال القيسي - مندوبك الطبي"
                   className="w-full max-h-[420px] object-contain rounded-2xl shadow-2xl border border-teal-500/30"
                   referrerPolicy="no-referrer"
@@ -10451,18 +13924,22 @@ export default function App() {
         isOpen={isQRScannerModalOpen}
         onClose={() => setIsQRScannerModalOpen(false)}
         products={products}
+        onShowCV={() => {
+          setIsQRScannerModalOpen(false);
+          setIsCVPageVisible(true);
+        }}
         onProductScanned={(scannedProduct, quantityToAdd = 1) => {
-          const currentQty = Number(orderInputs[scannedProduct.id] || 0);
-          const newQty = currentQty + quantityToAdd;
-          const updatedOrder = {
-            ...orderInputs,
-            [scannedProduct.id]: String(newQty),
-          };
-          setOrderInputs(updatedOrder);
-          try {
-            localStorage.setItem("mandoubak_draft_order", JSON.stringify(updatedOrder));
-          } catch (e) {}
-          showSuccess(`تمت إضافة ${quantityToAdd} ${scannedProduct.unit || "علبة"} من (${scannedProduct.name}) إلى الطلبية بنجاح! 🛒`);
+          askConfirmation({
+            title: "تأكيد إضافة الصنف",
+            message: `هل تريد إضافة ${quantityToAdd} ${scannedProduct.name} إلى الطلبية؟`,
+            confirmLabel: "إضافة",
+            cancelLabel: "تراجع",
+            isDestructive: false,
+            onConfirm: () => {
+              handleAddToOrder(scannedProduct, quantityToAdd);
+              setIsQRScannerModalOpen(false);
+            }
+          });
         }}
       />
 
@@ -10480,6 +13957,13 @@ export default function App() {
           } catch (e) {}
           showSuccess(enabled ? "تم تفعيل القفل بالبصمة بنجاح 🔒" : "تم تعطيل القفل بالبصمة 🔓");
         }}
+        registeredUsers={registeredUsers}
+        onUpdateUserPermissions={handleUpdateUserPermissions}
+        onOpenPermissionsManager={() => {
+          setIsSettingsModalOpen(false);
+          setFocusedPermissionUserId(null);
+          setRepTab("permissions");
+        }}
         onOpenApkModal={() => setIsDownloadApkModalOpen(true)}
         onOpenGoogleChat={() => setIsGoogleChatOpen(true)}
       />
@@ -10496,6 +13980,13 @@ export default function App() {
       <DownloadApkModal
         isOpen={isDownloadApkModalOpen}
         onClose={() => setIsDownloadApkModalOpen(false)}
+      />
+
+      {/* Secret CV Barcode QR Modal */}
+      <CVBarcodeModal
+        isOpen={isCVBarcodeModalOpen}
+        onClose={() => setIsCVBarcodeModalOpen(false)}
+        showToast={(msg, type) => type === "error" ? showError(msg) : showSuccess(msg)}
       />
 
       {/* Compact Footer */}

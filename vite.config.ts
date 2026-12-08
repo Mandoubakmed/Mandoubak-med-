@@ -16,25 +16,25 @@ export default defineConfig(() => {
         includeAssets: [
           'favicon.ico',
           'apple-touch-icon.png',
-          'app-logo.jpg',
-          'app-logo.png',
+          'dr-belal.jpg',
           'icons/pwa-192x192.png',
           'icons/pwa-512x512.png',
           'icons/pwa-maskable-512x512.png',
         ],
         manifest: {
           id: '/',
-          name: 'مندوبك الطبي | Mandoubak Med',
+          name: 'مندوبك الطبي - Mandoubak Med',
           short_name: 'مندوبك الطبي',
-          description: 'منظومة المندوب الطبي وإدارة طلبيات الأدوية والمخزون الصيدلاني',
+          description: 'تطبيق مندوبك الطبي للمبيعات والطلبيات الطبية | النسخة الرسمية المعتمدة والوحيدة للنشر والإنتاج برعاية د. بلال القيسي (Dr. Belal Alqaisi).',
           theme_color: '#0f766e',
-          background_color: '#f8fafc',
+          background_color: '#F8F7F4',
           display: 'standalone',
-          orientation: 'portrait',
+          orientation: 'portrait-primary',
           lang: 'ar',
           dir: 'rtl',
           scope: '/',
           start_url: '/',
+          prefer_related_applications: false,
           categories: ['medical', 'business', 'shopping'],
           icons: [
             {
@@ -44,16 +44,28 @@ export default defineConfig(() => {
               purpose: 'any',
             },
             {
+              src: '/icons/pwa-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+            {
               src: '/icons/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/icons/pwa-maskable-512x512.png',
+              src: '/icons/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
+            },
+            {
+              src: '/apple-touch-icon.png',
+              sizes: '180x180',
+              type: 'image/png',
+              purpose: 'any',
             },
           ],
           shortcuts: [
@@ -83,6 +95,7 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/firebase-messaging-sw\.js$/],
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
@@ -129,16 +142,13 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
-        'react': path.resolve(__dirname, 'node_modules/react'),
-        'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
       },
       dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
     },
@@ -239,7 +249,7 @@ export default defineConfig(() => {
           },
         },
       },
-      chunkSizeWarningLimit: 800,
+      chunkSizeWarningLimit: 2000,
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

@@ -2,23 +2,37 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
-import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
-import admin from "firebase-admin";
+import { getApps, initializeApp as initializeAdminApp, cert } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import { getFirestore, Firestore, Query } from "firebase-admin/firestore";
-import { GoogleGenAI, Type, GenerateVideosOperation } from "@google/genai";
+import { getMessaging as getAdminMessaging } from "firebase-admin/messaging";
+import { GoogleGenAI, Type, ThinkingLevel, GenerateVideosOperation } from "@google/genai";
 
-import session from 'express-session';
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    }
+  }
+});
+
 import axios from 'axios';
 import qs from 'qs';
-import { DEFAULT_PRODUCTS } from "./src/data/defaultProducts";
+import { DEFAULT_PRODUCTS } from "./src/data/defaultProducts.ts";
+import { isTelegramConfigured, notifyTelegramSafely, sendTelegramAlert } from "./lib/telegramAlert.ts";
 
 dotenv.config();
 process.env.DISABLE_HMR = "true";
 
 export const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const DB_FILE = path.join(process.cwd(), "data-store.json");
+const SEED_DB_FILE = path.join(process.cwd(), "data-store.json");
+const DB_FILE = process.env.VERCEL
+  ? path.join("/tmp", "data-store.json")
+  : SEED_DB_FILE;
+let inMemoryDBFallback: DB | null = null;
 
 // Initialize Firebase Admin if configuration exists
 const firebaseConfigPath = path.join(process.cwd(), "firebase-applet-config.json");
@@ -29,20 +43,48 @@ if (fs.existsSync(firebaseConfigPath)) {
   try {
     const config = JSON.parse(fs.readFileSync(firebaseConfigPath, "utf8"));
     if (config.projectId && config.projectId !== "remixed-project-id") {
-      admin.initializeApp({
-        projectId: config.projectId
-      });
+      if (getApps().length === 0) {
+        let serviceAccountCred: any = null;
+        const saJsonRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+        if (saJsonRaw && saJsonRaw.trim().startsWith("{")) {
+          try {
+            serviceAccountCred = JSON.parse(saJsonRaw);
+          } catch (parseErr: any) {
+            console.warn("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format:", parseErr?.message || parseErr);
+          }
+        } else if (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) {
+          serviceAccountCred = {
+            projectId: config.projectId,
+            clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+            privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n"),
+          };
+        }
+
+        initializeAdminApp(
+          serviceAccountCred
+            ? {
+                credential: cert(serviceAccountCred),
+                projectId: config.projectId,
+              }
+            : {
+                projectId: config.projectId,
+              }
+        );
+      }
       if (config.firestoreDatabaseId && config.firestoreDatabaseId !== "(default)") {
         dbAdmin = getFirestore(config.firestoreDatabaseId);
       } else {
         dbAdmin = getFirestore();
       }
-      isFirebaseEnabled = true;
       console.log("Firebase Admin initialized for project:", config.projectId, "Database:", config.firestoreDatabaseId || "(default)");
 
-      // Probe Admin permissions
-      dbAdmin.collection("products").limit(1).get()
+      // Only enable Firebase Admin routes AFTER verifying server credentials (with a strict 3s timeout)
+      Promise.race([
+        dbAdmin.collection("products").limit(1).get(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Firebase Admin probe timeout (>3000ms)")), 3000))
+      ])
         .then(() => {
+          isFirebaseEnabled = true;
           console.log("Firebase Admin server permissions verified.");
         })
         .catch((err: any) => {
@@ -57,6 +99,17 @@ if (fs.existsSync(firebaseConfigPath)) {
     console.warn("Firebase Admin skipped or failed to initialize, running offline:", err.message);
   }
 }
+
+// Disable Express ETag generation so dynamic /api/* responses never return stale 304 caches
+app.set("etag", false);
+
+// Prevent browser/proxy caching on all /api/* endpoints
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  next();
+});
 
 // Enable CORS with full credentials and cookie support for browsers, iframes, and mobile apps
 app.use((req, res, next) => {
@@ -76,167 +129,386 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(session({
-  secret: process.env.SESSION_SECRET || 'dev-secret-change-me',
-  resave: false,
-  saveUninitialized: false,
-  cookie: {
-    httpOnly: true,
-    sameSite: 'none',
-    secure: true
+// Parse JSON and URL-encoded request bodies (with rawBody preserved for webhook signature verification)
+app.use(express.json({
+  limit: "50mb",
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf;
   }
 }));
+app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Cookie diagnostics & verification endpoint
-app.get("/api/diagnostics/cookies", (req, res) => {
-  const clientCookies = req.headers.cookie || "";
-  // Modern cross-site partitioned cookie
-  res.setHeader("Set-Cookie", "mandoubak_session_probe=active; Path=/; SameSite=None; Secure; Partitioned; Max-Age=86400");
-  res.json({
-    success: true,
-    message: "فحص الكوكيز نشط وتعمل ملفات تعريف الارتباط بنجاح",
-    hasCookies: Boolean(clientCookies),
-    receivedCookiesCount: clientCookies ? clientCookies.split(";").length : 0,
-    cookiePolicy: "SameSite=None; Secure; Partitioned",
-    timestamp: new Date().toISOString()
-  });
-});
+// --- SESSION & AUTHENTICATION HELPERS ---
+const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || "").trim();
+const SERVER_SESSION_SECRET =
+  RAW_SESSION_SECRET && RAW_SESSION_SECRET !== "YOUR_SESSION_SECRET"
+    ? RAW_SESSION_SECRET
+    : crypto.randomBytes(32).toString("hex");
 
-app.use(
-  express.json({
-    limit: "25mb",
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    }
-  })
-);
-app.use(express.urlencoded({ extended: true, limit: "25mb" }));
+interface AppSessionPayload {
+  uid: string;
+  role: "rep" | "admin" | "pharmacy" | "doctor";
+  email?: string;
+  phone?: string;
+  iat: number;
+  exp: number;
+}
 
-// Explicitly serve Web App Manifest and Service Worker with standard PWA headers
-app.get(["/manifest.webmanifest", "/manifest.json", "/site.webmanifest"], (req, res) => {
-  const manifestFile = path.join(process.cwd(), "public", "manifest.webmanifest");
-  res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Cache-Control", "public, max-age=3600");
-  res.sendFile(manifestFile);
-});
+function signAppSessionToken(payload: Omit<AppSessionPayload, "iat" | "exp">, ttlMs = 7 * 24 * 60 * 60 * 1000): string {
+  const now = Date.now();
+  const fullPayload: AppSessionPayload = {
+    ...payload,
+    iat: now,
+    exp: now + ttlMs,
+  };
+  const body = Buffer.from(JSON.stringify(fullPayload), "utf8").toString("base64url");
+  const sig = crypto.createHmac("sha256", SERVER_SESSION_SECRET).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
 
-app.get("/sw.js", (req, res) => {
-  const swPath = fs.existsSync(path.join(process.cwd(), "dist", "sw.js"))
-    ? path.join(process.cwd(), "dist", "sw.js")
-    : path.join(process.cwd(), "public", "sw.js");
-  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-  res.setHeader("Service-Worker-Allowed", "/");
-  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-  res.sendFile(swPath);
-});
-
-app.use(express.static(path.join(process.cwd(), "public")));
-
-// OAuth routes
-app.get('/auth/google', (req, res) => {
-  const state = Math.random().toString(36).slice(2);
-  (req as any).session.oauth_state = state;
-
-  const params = new URLSearchParams({
-    client_id: process.env.GOOGLE_CLIENT_ID!,
-    redirect_uri: process.env.GOOGLE_REDIRECT_URI!,
-    response_type: 'code',
-    scope: 'openid email profile',
-    access_type: 'offline',
-    prompt: 'consent',
-    state
-  });
-
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-  res.redirect(authUrl);
-});
-
-app.get('/auth/google/callback', async (req, res) => {
+function verifyAppSessionToken(token: string): AppSessionPayload | null {
   try {
-    const { code, state, error } = req.query;
-
-    if (error) {
-      return res.status(400).send('Google OAuth error: ' + error);
+    const parts = token.split(".");
+    if (parts.length !== 2) return null;
+    const [body, sig] = parts;
+    if (!body || !sig) return null;
+    const expectedSig = crypto.createHmac("sha256", SERVER_SESSION_SECRET).update(body).digest("base64url");
+    const sigBuf = Buffer.from(sig, "utf8");
+    const expectedBuf = Buffer.from(expectedSig, "utf8");
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
     }
-
-    if (!code || state !== (req as any).session.oauth_state) {
-      return res.status(400).send('Invalid request');
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as AppSessionPayload;
+    if (!parsed || !parsed.uid || !parsed.role || typeof parsed.exp !== "number" || parsed.exp <= Date.now()) {
+      return null;
     }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
-    const tokenResponse = await axios.post(
-      'https://oauth2.googleapis.com/token',
-      qs.stringify({
-        code,
-        client_id: process.env.GOOGLE_CLIENT_ID,
-        client_secret: process.env.GOOGLE_CLIENT_SECRET,
-        redirect_uri: process.env.GOOGLE_REDIRECT_URI,
-        grant_type: 'authorization_code'
-      }),
-      {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+function isRepIdentity(email?: string, phone?: string, uid?: string): boolean {
+  const lowerEmail = String(email || "").trim().toLowerCase();
+  const digits = String(phone || "").replace(/\D/g, "");
+  return (
+    uid === "u_rep" ||
+    lowerEmail === "belalalqaisi55@gmail.com" ||
+    digits.endsWith("776600049")
+  );
+}
+
+async function resolveAuthenticatedIdentity(req: express.Request): Promise<{
+  uid: string;
+  role: "rep" | "admin" | "pharmacy" | "doctor";
+  email?: string;
+  phone?: string;
+  firebaseUser?: any;
+} | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return null;
+  }
+  const token = authHeader.split("Bearer ")[1]?.trim();
+  if (!token) {
+    return null;
+  }
+
+  // 1. Verify server-signed HMAC session token (2-part token)
+  if (token.split(".").length === 2) {
+    const session = verifyAppSessionToken(token);
+    if (!session) return null;
+    return {
+      uid: session.uid,
+      role: session.role,
+      email: session.email,
+      phone: session.phone,
+    };
+  }
+
+  // 2. Verify Firebase ID Token (3-part JWT)
+  if (getApps().length === 0) {
+    return null;
+  }
+  const decodedToken = await Promise.race([
+    getAuth().verifyIdToken(token),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(Object.assign(new Error("Token verification timeout"), { code: "auth/timeout" })), 8000)
+    ),
+  ]);
+
+  const tokenEmail = typeof decodedToken.email === "string" ? decodedToken.email.trim().toLowerCase() : "";
+  const tokenPhone = typeof decodedToken.phone_number === "string" ? decodedToken.phone_number : "";
+  const isVerifiedSuperRep =
+    (tokenEmail === "belalalqaisi55@gmail.com" && decodedToken.email_verified !== false) ||
+    tokenPhone.replace(/\D/g, "").endsWith("776600049");
+
+  let role: "rep" | "admin" | "pharmacy" | "doctor" = isVerifiedSuperRep ? "rep" : "pharmacy";
+  let effectiveUid = isVerifiedSuperRep ? "u_rep" : decodedToken.uid;
+
+  if (!isVerifiedSuperRep) {
+    try {
+      const users = await fetchAllUsersFromDB();
+      const matched = users.find((u) => u.id === decodedToken.uid || (tokenEmail && u.email?.trim().toLowerCase() === tokenEmail));
+      if (matched?.role === "rep" || matched?.role === "admin" || matched?.role === "doctor" || matched?.role === "pharmacy") {
+        role = matched.role;
       }
-    );
+    } catch {
+      // Fallback to default client role
+    }
+  }
 
-    const { access_token } = tokenResponse.data;
-    const userResponse = await axios.get('https://www.googleapis.com/oauth2/v2/userinfo', {
-      headers: { Authorization: `Bearer ${access_token}` }
+  return {
+    uid: effectiveUid,
+    role,
+    email: decodedToken.email,
+    phone: tokenPhone || undefined,
+    firebaseUser: decodedToken,
+  };
+}
+
+// --- AUTHENTICATION MIDDLEWARE ---
+const verifyToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Unauthorized: No token provided" });
+  }
+  try {
+    const identity = await resolveAuthenticatedIdentity(req);
+    if (!identity) {
+      return res.status(401).json({ error: "Unauthorized: Invalid token", code: "auth/invalid-token" });
+    }
+    (req as any).user = identity.firebaseUser || {
+      uid: identity.uid,
+      role: identity.role,
+      email: identity.email,
+      phone: identity.phone,
+    };
+    (req as any).authUid = identity.uid;
+    (req as any).authRole = identity.role;
+    (req as any).isPrivileged = identity.role === "rep" || identity.role === "admin";
+    next();
+  } catch (error: any) {
+    const code = error?.code || "";
+    if (code === "auth/id-token-expired") {
+      console.warn("Token verification notice: Firebase ID token expired; client refresh required.");
+      return res.status(401).json({ error: "Unauthorized: Token expired", code });
+    }
+    console.warn("Token verification error:", error?.message || error);
+    return res.status(401).json({ error: "Unauthorized: Invalid token", code: code || "auth/invalid-token" });
+  }
+};
+
+const requireAuth = verifyToken;
+
+const requirePrivileged = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  void verifyToken(req, res, () => {
+    if (!(req as any).isPrivileged) {
+      return res.status(403).json({ error: "Forbidden: Admin or representative access required" });
+    }
+    next();
+  });
+};
+
+// --- HEALTH & AUTH ROUTES ---
+app.all("/api/health", (_req, res) => {
+  res.status(200).json({ ok: true, status: "healthy", timestamp: new Date().toISOString() });
+});
+
+app.get('/api/dashboard', requireAuth, (req, res) => {
+  res.json({ 
+    message: "Welcome to the dashboard",
+    user: (req as any).user 
+  });
+});
+
+app.get('/api/me', requireAuth, (req, res) => {
+  res.json({ user: (req as any).user || null });
+});
+
+app.get('/auth/logout', (_req, res) => {
+  res.status(200).json({ message: "Logged out successfully" });
+});
+
+// ... (Health & Diagnostics are public)
+
+const DEFAULT_CATALOG_CATEGORIES = [
+  "عام",
+  "مضادات حيوية",
+  "حقن مضاد حيوي",
+  "مسكنات وخافض حرارة",
+  "مسكنات ألم ومضادات التهاب",
+  "أدوية المعدة والحموضة",
+  "مضادات الحساسية",
+  "مضادات الفطريات",
+  "مضادات طفيليات مطهرة",
+  "أدوية القلب والضغط",
+  "أدوية السكري والغدد",
+  "فيتامينات ومكملات غذائية",
+  "أدوية السعال والجهاز التنفسي",
+  "قطرات ومراهم عيون وأذن",
+  "مستحضرات جلدية ومطهرات",
+  "أدوية الطوارئ والمحاليل",
+];
+
+function resolveCatalogCategory(
+  suggested: string | undefined,
+  availableCategories: string[],
+  allowNewCategories = false
+): { category: string; isNewCategory: boolean } {
+  const validCategories = availableCategories.length > 0 ? availableCategories : DEFAULT_CATALOG_CATEGORIES;
+  const raw = String(suggested || "").trim().replace(/^["'`«]+|["'`»]+$/g, "");
+  if (!raw) {
+    return {
+      category: validCategories.includes("عام") ? "عام" : validCategories[0],
+      isNewCategory: false,
+    };
+  }
+
+  const exact = validCategories.find((c) => c.trim() === raw);
+  if (exact) return { category: exact, isNewCategory: false };
+
+  const normalizeAr = (str: string) =>
+    str
+      .trim()
+      .toLowerCase()
+      .replace(/[أإآ]/g, "ا")
+      .replace(/ة/g, "ه")
+      .replace(/ى/g, "ي")
+      .replace(/\s+/g, " ");
+
+  const normRaw = normalizeAr(raw);
+  const normExact = validCategories.find((c) => normalizeAr(c) === normRaw);
+  if (normExact) return { category: normExact, isNewCategory: false };
+
+  const partial = validCategories.find((c) => {
+    const nc = normalizeAr(c);
+    return nc.length > 1 && (normRaw.includes(nc) || nc.includes(normRaw));
+  });
+  if (partial) return { category: partial, isNewCategory: false };
+
+  if (allowNewCategories && raw.length >= 2 && raw.length <= 60 && normRaw !== "عام") {
+    return { category: raw, isNewCategory: true };
+  }
+
+  return {
+    category: validCategories.includes("عام") ? "عام" : validCategories[0],
+    isNewCategory: false,
+  };
+}
+
+function normalizeCatalogCategory(suggested: string | undefined, availableCategories: string[]): string {
+  return resolveCatalogCategory(suggested, availableCategories, false).category;
+}
+
+async function classifySingleProductWithGemini(params: {
+  name?: string;
+  activeIngredient?: string;
+  description?: string;
+  availableCategories?: string[];
+  allowNewCategories?: boolean;
+}) {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error("مفتاح Gemini API غير مهيأ على الخادم.");
+  }
+
+  const categoriesList =
+    Array.isArray(params.availableCategories) && params.availableCategories.length > 0
+      ? Array.from(new Set(params.availableCategories.map((c) => String(c || "").trim()).filter(Boolean)))
+      : DEFAULT_CATALOG_CATEGORIES;
+
+  const allowNew = Boolean(params.allowNewCategories);
+
+  const prompt = `حلّل بيانات الصنف الطبي التالي واختر له التصنيف الأنسب من قائمة الفئات المتاحة في النظام${
+    allowNew ? "، أو اقترح تصنيفاً طبياً جديداً ومختصراً إذا لم تتطابق أي فئة متاحة بدقة" : " حصراً"
+  }:
+- اسم الصنف: ${params.name || "غير محدد"}
+- المادة الفعالة: ${params.activeIngredient || "غير محددة"}
+- الوصف / دواعي الاستخدام: ${params.description || "غير متوفر"}
+
+الفئات المتاحة في النظام:
+${categoriesList.map((c, idx) => `${idx + 1}. ${c}`).join("\n")}`;
+
+  const { response, modelUsed } = await robustGenerateContent(
+    ai,
+    "gemini-4-hydrogen",
+    prompt,
+    {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      systemInstruction: allowNew
+        ? "أنت صيدلاني إكلينيكي خبير بتصنيف المستحضرات الدوائية والطبية. اختر الفئة الأنسب من القائمة المتاحة أولاً؛ وإذا لم يناسب الصنف أي فئة متاحة بدقة، اقترح اسماً عربياً موجزاً لتصنيف جديد مناسب واضبط isNewCategory على true. استنتج المادة الفعالة العلمية بدقة واكتب سبباً مختصراً بالعربية."
+        : "أنت صيدلاني إكلينيكي خبير بتصنيف المستحضرات الدوائية والطبية في الصيدليات. يجب اختيار فئة واحدة مطابقة تماماً لقائمة الفئات المتاحة في النظام، وتحديد المادة الفعالة العلمية بدقة إن أمكن، وكتابة سبب مختصر بالعربية.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          category: {
+            type: Type.STRING,
+            description: allowNew
+              ? "اسم الفئة المختارة من القائمة المتاحة أو اسم تصنيف جديد مختصر بالعربية."
+              : "اسم الفئة المختارة بالنص المطابق من قائمة الفئات المتاحة.",
+          },
+          isNewCategory: {
+            type: Type.BOOLEAN,
+            description: "true إذا كان التصنيف جديداً وغير موجود في القائمة المتاحة، وfalse إذا كان موجوداً.",
+          },
+          detectedActiveIngredient: {
+            type: Type.STRING,
+            description: "الاسم العلمي / المادة الفعالة المستنتجة إن أمكن (أو نص فارغ).",
+          },
+          confidence: {
+            type: Type.STRING,
+            description: "مستوى الثقة: عالية أو متوسطة أو منخفضة.",
+          },
+          reason: {
+            type: Type.STRING,
+            description: "سبب التصنيف باختصار شديد باللغة العربية.",
+          },
+        },
+        required: ["category", "confidence", "reason"],
+      },
+    },
+    false
+  );
+
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  const resolved = resolveCatalogCategory(parsed?.category, categoriesList, allowNew);
+
+  return {
+    category: resolved.category,
+    isNewCategory: resolved.isNewCategory,
+    detectedActiveIngredient: String(parsed?.detectedActiveIngredient || "").trim(),
+    confidence: String(parsed?.confidence || "عالية").trim(),
+    reason: String(parsed?.reason || "").trim(),
+    model: modelUsed,
+  };
+}
+
+// Auto-categorize product based on name / active ingredient / description
+app.post("/api/categorize-product", requireAuth, async (req, res) => {
+  const { productName, name, activeIngredient, description, availableCategories } = req.body || {};
+  const itemName = String(productName || name || "").trim();
+  const ingredient = String(activeIngredient || "").trim();
+  const desc = String(description || "").trim();
+
+  if (!itemName && !ingredient && !desc) {
+    return res.status(400).json({ error: "يرجى إدخال اسم الصنف أو المادة الفعالة للتصنيف." });
+  }
+
+  try {
+    const result = await classifySingleProductWithGemini({
+      name: itemName,
+      activeIngredient: ingredient,
+      description: desc,
+      availableCategories,
     });
-
-    (req as any).session.user = userResponse.data;
-
-    res.send(`
-      <html>
-        <body>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS' }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <p>Authentication successful. This window should close automatically.</p>
-        </body>
-      </html>
-    `);
+    res.json({ success: true, ...result });
   } catch (err: any) {
-    res.status(500).send('Authentication failed');
+    console.error("AI Categorization failed:", err);
+    res.status(500).json({ error: err?.message || "تعذر تصنيف الصنف باستخدام Gemini AI." });
   }
 });
 
-app.get('/api/me', (req, res) => {
-  res.json({ user: (req as any).session?.user || null });
-});
-
-app.get('/auth/logout', (req, res) => {
-  (req as any).session?.destroy(() => {
-    res.redirect(process.env.FRONTEND_ORIGIN || '/');
-  });
-});
-
-// Health check endpoint
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", app: "مندوبك الطبي", timestamp: new Date().toISOString() });
-});
-
-// Diagnostics ping endpoint
-app.post("/api/diagnostics/ping", (req, res) => {
-  const receivedAt = new Date().toISOString();
-  const echoPayloadSize = req.body ? JSON.stringify(req.body).length : 0;
-  res.json({
-    success: true,
-    message: "Pong from Mandoubak Med server",
-    receivedAt,
-    clientTime: req.body?.clientTime,
-    echoPayloadSize,
-    headers: {
-      origin: req.headers["origin"] || "direct",
-      host: req.headers["host"],
-      userAgent: req.headers["user-agent"]
-    }
-  });
-});
 
 // Comprehensive system and network diagnostics endpoint
 app.get("/api/diagnostics/system", async (req, res) => {
@@ -410,6 +682,14 @@ app.get("/api/statuspage/rss", (req, res) => {
 });
 
 // Seed data structures in Arabic
+interface UserPermissions {
+  canAccessStockReports: boolean;
+  canReceiveTargetedNotifications: boolean;
+  canExportReports: boolean;
+  canViewVisits: boolean;
+  canViewAgreements: boolean;
+}
+
 interface User {
   id: string;
   phone: string;
@@ -423,7 +703,13 @@ interface User {
   isApproved?: boolean;
   status?: "approved" | "pending_approval" | "suspended" | "rejected";
   confirmationCode?: string;
+  fcmToken?: string;
+  fcmTokens?: string[];
+  fcmUpdatedAt?: string;
   createdAt: string;
+  permissions?: UserPermissions;
+  lat?: number;
+  lng?: number;
 }
 
 interface AppSettings {
@@ -434,7 +720,9 @@ interface AppSettings {
   enableVisitTracking?: boolean;
   drProfileAvatar?: string;
   productCategories?: string[];
+  categoryColors?: Record<string, string>;
   geminiWebhookSecret?: string;
+  adminPasscodeHash?: string;
 }
 
 
@@ -451,9 +739,144 @@ const DEFAULT_USERS: User[] = [
   {
     id: "u_rep",
     phone: "+967776600049",
-    name: "بلال القيسي (مندوب مبيعات طبي)",
+    name: "د/ بلال القيسي (المندوب الطبي والمسؤول)",
     role: "rep",
-    createdAt: new Date().toISOString()
+    email: "belalalqaisi55@gmail.com",
+    entityName: "المكتب العلمي والمبيعات الطبية (الإدارة)",
+    location: "صنعاء / جميع المحافظات",
+    isApproved: true,
+    status: "approved",
+    createdAt: "2026-09-08T00:17:54.975Z"
+  },
+  {
+    id: "c_nahda",
+    name: "د. سامر خالد",
+    entityName: "صيدلية النهضة الطبية",
+    phone: "+967770000001",
+    location: "شارع التحرير، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3533,
+    lng: 44.2078,
+    createdAt: "2026-09-10T08:00:00.000Z"
+  },
+  {
+    id: "c_nour",
+    name: "د. أحمد الصالح",
+    entityName: "صيدلية النور الحديثة",
+    phone: "+967770000002",
+    location: "شارع تعز، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3341,
+    lng: 44.2185,
+    createdAt: "2026-09-10T08:30:00.000Z"
+  },
+  {
+    id: "c_rawda",
+    name: "د. محمد فارع",
+    entityName: "صيدلية الروضة المركزية",
+    phone: "+967770000003",
+    location: "حي الروضة، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.4124,
+    lng: 44.2091,
+    createdAt: "2026-09-11T09:00:00.000Z"
+  },
+  {
+    id: "c_shifa",
+    name: "د. محمد القاسمي",
+    entityName: "صيدلية الشفاء التخصصية",
+    phone: "+967771234567",
+    location: "شارع حدة، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3218,
+    lng: 44.1950,
+    createdAt: "2026-09-11T09:30:00.000Z"
+  },
+  {
+    id: "c_amal",
+    name: "د. وفاء أحمد",
+    entityName: "مستشفى وعيادات الأمل التخصصي",
+    phone: "+967770000004",
+    location: "حدة، صنعاء",
+    role: "doctor",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3275,
+    lng: 44.1890,
+    createdAt: "2026-09-12T10:00:00.000Z"
+  },
+  {
+    id: "c_sina",
+    name: "د. مروان القدسي",
+    entityName: "صيدلية ابن سينا المركزية",
+    phone: "+967770000005",
+    location: "الدائري الغربي، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3610,
+    lng: 44.1872,
+    createdAt: "2026-09-12T10:30:00.000Z"
+  },
+  {
+    id: "c_salam",
+    name: "د. رياض الشميري",
+    entityName: "صيدلية السلام الكبرى",
+    phone: "+967770000006",
+    location: "الحصبة، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3850,
+    lng: 44.2010,
+    createdAt: "2026-09-13T11:00:00.000Z"
+  },
+  {
+    id: "c_quds",
+    name: "د. طارق الحكيمي",
+    entityName: "صيدلية القدس الدولية",
+    phone: "+967770000007",
+    location: "شارع الزبيري، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3480,
+    lng: 44.2015,
+    createdAt: "2026-09-13T11:30:00.000Z"
+  },
+  {
+    id: "c_hayat",
+    name: "د. سارة المنصوب",
+    entityName: "مركز الحياة الطبي التخصصي",
+    phone: "+967770000008",
+    location: "الأصبحي، صنعاء",
+    role: "doctor",
+    isApproved: true,
+    status: "approved",
+    lat: 15.2980,
+    lng: 44.2250,
+    createdAt: "2026-09-14T12:00:00.000Z"
+  },
+  {
+    id: "c_baraka",
+    name: "د. عبدالحكيم الشامي",
+    entityName: "صيدلية البركة النموذجية",
+    phone: "+967770000009",
+    location: "شارع الستين الجنوبي، صنعاء",
+    role: "pharmacy",
+    isApproved: true,
+    status: "approved",
+    lat: 15.3120,
+    lng: 44.1780,
+    createdAt: "2026-09-14T12:30:00.000Z"
   }
 ];
 
@@ -500,6 +923,11 @@ interface Order {
   items: OrderItem[];
   status: "pending" | "approved" | "completed" | "cancelled";
   createdAt: string;
+  notes?: string;
+  respondedAt?: string;
+  approvedAt?: string;
+  completedAt?: string;
+  updatedAt?: string;
   isArchived?: boolean;
   archivedAt?: string;
 }
@@ -530,6 +958,9 @@ interface Notification {
   targetClientId?: string;
   targetClientName?: string;
   createdAt: string;
+  isArchived?: boolean;
+  archivedAt?: string;
+  fcmDispatchedBy?: string;
 }
 
 export type AgreementType = "bonus" | "samples" | "gift_support" | "discount_terms" | "other";
@@ -644,20 +1075,41 @@ function getDefaults() {
 function getDB(): DB {
   try {
     const defaults = getDefaults();
+    const defaultProducts = defaults.products && defaults.products.length > 0 ? defaults.products : DEFAULT_PRODUCTS;
+    const defaultUsers = defaults.users && defaults.users.length > 0 ? defaults.users : DEFAULT_USERS;
+
     if (!fs.existsSync(DB_FILE)) {
-      const initialDB: DB = {
-        users: defaults.users,
-        products: defaults.products,
-        stockReports: [],
-        orders: [],
-        visits: [],
-        notifications: [],
-        agreements: [],
-        complaints: [],
-        trashArchive: [],
-        geminiWebhooks: []
-      };
-      fs.writeFileSync(DB_FILE, JSON.stringify(initialDB, null, 2), "utf8");
+      if (inMemoryDBFallback) {
+        return inMemoryDBFallback;
+      }
+      let initialDB: DB | null = null;
+      if (DB_FILE !== SEED_DB_FILE && fs.existsSync(SEED_DB_FILE)) {
+        try {
+          initialDB = JSON.parse(fs.readFileSync(SEED_DB_FILE, "utf8")) as DB;
+        } catch {
+          initialDB = null;
+        }
+      }
+      if (!initialDB) {
+        initialDB = {
+          users: defaultUsers,
+          products: defaultProducts,
+          stockReports: [],
+          orders: [],
+          visits: [],
+          notifications: [],
+          agreements: [],
+          complaints: [],
+          trashArchive: [],
+          geminiWebhooks: []
+        };
+      }
+      inMemoryDBFallback = initialDB;
+      try {
+        fs.writeFileSync(DB_FILE, JSON.stringify(initialDB, null, 2), "utf8");
+      } catch {
+        // Ignore read-only filesystem errors and continue using in-memory fallback
+      }
       return initialDB;
     }
 
@@ -665,11 +1117,11 @@ function getDB(): DB {
     const parsed = JSON.parse(data) as DB;
     
     // Ensure lists are initialized
-    if (!parsed.users) parsed.users = [];
+    if (!parsed.users) parsed.users = defaultUsers;
     const defaultClientIds = new Set(["c_1", "c_2", "c_3", "c_4", "c_5"]);
     parsed.users = parsed.users.filter((u) => !defaultClientIds.has(u.id));
 
-    if (!parsed.products || parsed.products.length === 0) parsed.products = defaults.products;
+    if (!parsed.products || parsed.products.length === 0) parsed.products = defaultProducts;
     if (!parsed.stockReports) parsed.stockReports = [];
     if (!parsed.orders) parsed.orders = [];
     if (!parsed.visits) parsed.visits = [];
@@ -679,12 +1131,14 @@ function getDB(): DB {
     if (!parsed.trashArchive) parsed.trashArchive = [];
     if (!parsed.geminiWebhooks) parsed.geminiWebhooks = [];
 
+    inMemoryDBFallback = parsed;
     return parsed;
   } catch (err) {
     console.error("Error reading database", err);
+    if (inMemoryDBFallback) return inMemoryDBFallback;
     return {
-      users: [],
-      products: [],
+      users: DEFAULT_USERS,
+      products: DEFAULT_PRODUCTS,
       stockReports: [],
       orders: [],
       visits: [],
@@ -700,6 +1154,7 @@ function getDB(): DB {
 
 // Save database
 function saveDB(db: DB) {
+  inMemoryDBFallback = db;
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf8");
   } catch (err) {
@@ -716,8 +1171,11 @@ async function fetchAllUsersFromDB(): Promise<User[]> {
 
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      const snap = await dbAdmin.collection("users").get();
-      snap.forEach((doc) => {
+      const snap = (await Promise.race([
+        dbAdmin.collection("users").get(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore users fetch timeout")), 2500))
+      ])) as any;
+      snap.forEach((doc: any) => {
         if (!defaultClientIds.has(doc.id)) {
           list.push(doc.data() as User);
         } else {
@@ -737,9 +1195,9 @@ async function fetchAllUsersFromDB(): Promise<User[]> {
 
   list = list.filter((u) => !defaultClientIds.has(u.id));
 
-  // Ensure rep is synced so rep always exists
+  // Ensure only the rep/admin account is always present (never resurrect deleted clients)
   let hasChanges = false;
-  for (const defU of DEFAULT_USERS) {
+  for (const defU of DEFAULT_USERS.filter((u) => u.role === "rep" || u.id === "u_rep")) {
     const existing = list.find((u) => u.id === defU.id || (defU.phone && u.phone === defU.phone));
     if (!existing) {
       list.push(defU);
@@ -855,7 +1313,12 @@ async function saveProductToDB(product: Product): Promise<void> {
     }
   }
   const db = getDB();
-  db.products.push(product);
+  const existingIdx = db.products.findIndex((p) => p.id === product.id);
+  if (existingIdx >= 0) {
+    db.products[existingIdx] = product;
+  } else {
+    db.products.push(product);
+  }
   saveDB(db);
 }
 
@@ -1005,7 +1468,7 @@ async function fetchOrdersFromDB(clientId?: string): Promise<Order[]> {
 async function saveOrderToDB(order: Order): Promise<void> {
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      await dbAdmin.collection("orders").doc(order.id).set(order);
+      await dbAdmin.collection("orders").doc(order.id).set(order, { merge: true });
       return;
     } catch (e: any) {
       console.warn("Firebase operation fallback (save order):", e.message);
@@ -1013,17 +1476,34 @@ async function saveOrderToDB(order: Order): Promise<void> {
     }
   }
   const db = getDB();
-  db.orders.unshift(order);
+  const idx = db.orders.findIndex((o) => o.id === order.id);
+  if (idx !== -1) {
+    db.orders[idx] = { ...db.orders[idx], ...order };
+  } else {
+    db.orders.unshift(order);
+  }
   saveDB(db);
 }
 
-async function updateOrderStatusInDB(id: string, status: string): Promise<Order | null> {
+async function updateOrderStatusInDB(id: string, status: string, orderData?: any): Promise<Order | null> {
+  const now = new Date().toISOString();
   if (isFirebaseEnabled && dbAdmin) {
     try {
       const docRef = dbAdmin.collection("orders").doc(id);
       const doc = await docRef.get();
       if (doc.exists) {
-        await docRef.update({ status });
+        const currentData = (doc.data() || {}) as Partial<Order>;
+        const updateFields: Record<string, any> = { status, updatedAt: now };
+        if (status !== "pending" && !currentData.respondedAt) {
+          updateFields.respondedAt = now;
+        }
+        if (status === "approved" && !currentData.approvedAt) {
+          updateFields.approvedAt = now;
+        }
+        if (status === "completed" && !currentData.completedAt) {
+          updateFields.completedAt = now;
+        }
+        await docRef.update(updateFields);
         const updated = await docRef.get();
         return updated.data() as Order;
       }
@@ -1035,16 +1515,47 @@ async function updateOrderStatusInDB(id: string, status: string): Promise<Order 
   const db = getDB();
   const idx = db.orders.findIndex((o) => o.id === id);
   if (idx !== -1) {
-    db.orders[idx].status = status as any;
+    const current = db.orders[idx] as any;
+    current.status = status as any;
+    current.updatedAt = now;
+    if (status !== "pending" && !current.respondedAt) {
+      current.respondedAt = now;
+    }
+    if (status === "approved" && !current.approvedAt) {
+      current.approvedAt = now;
+    }
+    if (status === "completed" && !current.completedAt) {
+      current.completedAt = now;
+    }
     saveDB(db);
     return db.orders[idx];
   }
+
+  // If order was not yet in local db.orders, but orderData was provided, upsert it!
+  if (orderData) {
+    const newOrder: Order = {
+      ...orderData,
+      id,
+      status: status as any,
+      updatedAt: now,
+      respondedAt: orderData.respondedAt || (status !== "pending" ? now : undefined),
+      approvedAt: orderData.approvedAt || (status === "approved" ? now : undefined),
+      completedAt: orderData.completedAt || (status === "completed" ? now : undefined),
+      createdAt: orderData.createdAt || now,
+    };
+    db.orders.unshift(newOrder);
+    saveDB(db);
+    return newOrder;
+  }
+
   return null;
 }
 
-async function archiveOrderInDB(id: string, isArchived: boolean = true): Promise<Order | null> {
-  const archivedAt = isArchived ? new Date().toISOString() : undefined;
-  const status = isArchived ? "completed" : "approved";
+async function archiveOrderInDB(id: string, isArchived: boolean = true, orderData?: any): Promise<Order | null> {
+  const now = new Date().toISOString();
+  const archivedAt = isArchived ? now : undefined;
+  let fbResult: Order | null = null;
+
   if (isFirebaseEnabled && dbAdmin) {
     try {
       const docRef = dbAdmin.collection("orders").doc(id);
@@ -1052,59 +1563,146 @@ async function archiveOrderInDB(id: string, isArchived: boolean = true): Promise
       if (doc.exists) {
         await docRef.update({
           isArchived,
-          status,
-          archivedAt: archivedAt || null
+          archivedAt: archivedAt || null,
+          updatedAt: now
         });
         const updated = await docRef.get();
-        return updated.data() as Order;
+        fbResult = updated.data() as Order;
+      } else if (orderData) {
+        const upsertOrder: Order = {
+          ...orderData,
+          id,
+          isArchived,
+          updatedAt: now,
+          ...(archivedAt ? { archivedAt } : {})
+        };
+        if (!isArchived) delete (upsertOrder as any).archivedAt;
+        await docRef.set(upsertOrder, { merge: true });
+        fbResult = upsertOrder;
       }
     } catch (e: any) {
       console.warn("Firebase archive order fallback:", e.message);
     }
   }
+
   const db = getDB();
   const idx = db.orders.findIndex((o) => o.id === id);
   if (idx !== -1) {
     db.orders[idx].isArchived = isArchived;
-    db.orders[idx].status = status;
-    db.orders[idx].archivedAt = archivedAt;
+    db.orders[idx].updatedAt = now;
+    if (archivedAt) {
+      db.orders[idx].archivedAt = archivedAt;
+    } else {
+      delete db.orders[idx].archivedAt;
+    }
     saveDB(db);
-    return db.orders[idx];
+    return fbResult || db.orders[idx];
   }
+
+  if (fbResult || orderData) {
+    const source = fbResult || orderData;
+    const upserted: Order = {
+      ...source,
+      id,
+      isArchived,
+      updatedAt: now,
+      createdAt: source.createdAt || now,
+    };
+    if (archivedAt) {
+      upserted.archivedAt = archivedAt;
+    } else {
+      delete upserted.archivedAt;
+    }
+    db.orders.unshift(upserted);
+    saveDB(db);
+    return upserted;
+  }
+
   return null;
 }
 
-async function archiveAllCompletedOrdersInDB(): Promise<number> {
-  let count = 0;
+async function archiveAllCompletedOrdersInDB(clientOrders?: Order[]): Promise<number> {
+  let fbCount = 0;
+  let localCount = 0;
   const now = new Date().toISOString();
+
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      const snap = await dbAdmin.collection("orders").where("status", "==", "completed").get();
+      const snapCompleted = await dbAdmin.collection("orders").where("status", "==", "completed").get();
+      const snapCancelled = await dbAdmin.collection("orders").where("status", "==", "cancelled").get();
       const batch = dbAdmin.batch();
-      snap.forEach((doc) => {
+      const seenIds = new Set<string>();
+      snapCompleted.forEach((doc) => {
         const data = doc.data();
+        seenIds.add(doc.id);
         if (!data.isArchived) {
-          batch.update(doc.ref, { isArchived: true, archivedAt: now });
-          count++;
+          batch.update(doc.ref, { isArchived: true, archivedAt: now, updatedAt: now });
+          fbCount++;
         }
       });
-      if (count > 0) {
+      snapCancelled.forEach((doc) => {
+        const data = doc.data();
+        seenIds.add(doc.id);
+        if (!data.isArchived) {
+          batch.update(doc.ref, { isArchived: true, archivedAt: now, updatedAt: now });
+          fbCount++;
+        }
+      });
+      if (Array.isArray(clientOrders)) {
+        for (const co of clientOrders) {
+          if (co && co.id && !seenIds.has(co.id) && (co.status === "completed" || co.status === "cancelled")) {
+            batch.set(dbAdmin.collection("orders").doc(co.id), { ...co, isArchived: true, archivedAt: co.archivedAt || now, updatedAt: now }, { merge: true });
+            fbCount++;
+          }
+        }
+      }
+      if (fbCount > 0) {
         await batch.commit();
       }
     } catch (e: any) {
       console.warn("Firebase batch archive completed orders fallback:", e.message);
     }
   }
+
   const db = getDB();
+  const existingMap = new Map<string, number>();
+  db.orders.forEach((o, i) => existingMap.set(o.id, i));
+
   db.orders.forEach((o) => {
-    if (o.status === "completed" && !o.isArchived) {
+    if ((o.status === "completed" || o.status === "cancelled") && !o.isArchived) {
       o.isArchived = true;
       o.archivedAt = now;
-      count++;
+      o.updatedAt = now;
+      localCount++;
     }
   });
-  if (count > 0) saveDB(db);
-  return count;
+
+  if (Array.isArray(clientOrders)) {
+    for (const co of clientOrders) {
+      if (!co || !co.id) continue;
+      if (co.status !== "completed" && co.status !== "cancelled") continue;
+      const existingIdx = existingMap.get(co.id);
+      if (existingIdx !== undefined) {
+        if (!db.orders[existingIdx].isArchived) {
+          db.orders[existingIdx].isArchived = true;
+          db.orders[existingIdx].archivedAt = co.archivedAt || now;
+          db.orders[existingIdx].updatedAt = now;
+          localCount++;
+        }
+      } else {
+        db.orders.unshift({
+          ...co,
+          isArchived: true,
+          archivedAt: co.archivedAt || now,
+          updatedAt: now
+        });
+        localCount++;
+      }
+    }
+  }
+
+  if (localCount > 0) saveDB(db);
+  return Math.max(fbCount, localCount);
 }
 
 // ---------------- ADMIN TRASH & RECYCLE BIN ARCHIVE ----------------
@@ -1319,15 +1917,31 @@ async function clearTrashArchiveFromDB(itemType?: string): Promise<number> {
   return deletedCount;
 }
 
-async function deleteOrderFromDB(id: string, deletedBy = "د. بلال القيسي"): Promise<boolean> {
+async function deleteOrderFromDB(id: string, deletedBy = "د. بلال القيسي", orderData?: any): Promise<boolean> {
   const db = getDB();
-  const existingOrder = db.orders.find((o) => o.id === id);
+  let existingOrder = db.orders.find((o) => o.id === id) || orderData;
+
+  let deleted = false;
+  if (isFirebaseEnabled && dbAdmin) {
+    try {
+      const docRef = dbAdmin.collection("orders").doc(id);
+      const doc = await docRef.get();
+      if (doc.exists) {
+        if (!existingOrder) existingOrder = doc.data() as Order;
+        await docRef.delete();
+        deleted = true;
+      }
+    } catch (e: any) {
+      console.warn("Firebase delete order fallback:", e.message);
+    }
+  }
+
   if (existingOrder) {
     const oAny = existingOrder as any;
     await addTrashItemToDB({
       id: `trash_order_${id}_${Date.now()}`,
       itemType: "order",
-      title: `طلبية #${oAny.orderNumber || existingOrder.id.slice(-6)} - ${existingOrder.clientName || existingOrder.entityName || "العميل"}`,
+      title: `طلبية #${oAny.orderNumber || String(existingOrder.id || id).slice(-6)} - ${existingOrder.clientName || existingOrder.entityName || "العميل"}`,
       subtitle: `القيمة: ${oAny.totalAmount || 0} ر.ي (${existingOrder.items?.length || 0} صنف) | هاتف: ${oAny.clientPhone || oAny.phone || "غير مسجل"}`,
       originalId: id,
       deletedAt: new Date().toISOString(),
@@ -1343,21 +1957,9 @@ async function deleteOrderFromDB(id: string, deletedBy = "د. بلال القي�
       },
       data: existingOrder
     });
+    if (orderData) deleted = true;
   }
 
-  let deleted = false;
-  if (isFirebaseEnabled && dbAdmin) {
-    try {
-      const docRef = dbAdmin.collection("orders").doc(id);
-      const doc = await docRef.get();
-      if (doc.exists) {
-        await docRef.delete();
-        deleted = true;
-      }
-    } catch (e: any) {
-      console.warn("Firebase delete order fallback:", e.message);
-    }
-  }
   const initialLen = db.orders.length;
   db.orders = db.orders.filter((o) => o.id !== id);
   if (db.orders.length < initialLen) {
@@ -1367,15 +1969,48 @@ async function deleteOrderFromDB(id: string, deletedBy = "د. بلال القي�
   return deleted;
 }
 
-async function clearAllArchivedOrdersFromDB(deletedBy = "د. بلال القيسي"): Promise<number> {
+async function clearAllArchivedOrdersFromDB(deletedBy = "د. بلال القيسي", clientArchivedOrders?: Order[]): Promise<number> {
   const db = getDB();
-  const archivedOrders = db.orders.filter((o) => o.isArchived);
-  for (const o of archivedOrders) {
+  const localArchived = db.orders.filter((o) => o.isArchived);
+  const archivedMap = new Map<string, Order>();
+  localArchived.forEach((o) => archivedMap.set(o.id, o));
+  if (Array.isArray(clientArchivedOrders)) {
+    clientArchivedOrders.forEach((o) => {
+      if (o && o.id && !archivedMap.has(o.id)) {
+        archivedMap.set(o.id, o);
+      }
+    });
+  }
+
+  let fbDeletedCount = 0;
+  if (isFirebaseEnabled && dbAdmin) {
+    try {
+      const snap = await dbAdmin.collection("orders").where("isArchived", "==", true).get();
+      const batch = dbAdmin.batch();
+      snap.forEach((doc) => {
+        const docOrder = doc.data() as Order;
+        if (!archivedMap.has(doc.id)) {
+          archivedMap.set(doc.id, { ...docOrder, id: doc.id });
+        }
+        batch.delete(doc.ref);
+        fbDeletedCount++;
+      });
+      if (fbDeletedCount > 0) {
+        await batch.commit();
+      }
+    } catch (e: any) {
+      console.warn("Firebase clear archived orders fallback:", e.message);
+    }
+  }
+
+  const allArchived = Array.from(archivedMap.values());
+  let idx = 0;
+  for (const o of allArchived) {
     const oAny = o as any;
     await addTrashItemToDB({
-      id: `trash_order_${o.id}_${Date.now()}`,
+      id: `trash_order_${o.id}_${Date.now()}_${idx++}`,
       itemType: "order",
-      title: `طلبية سابقة #${oAny.orderNumber || o.id.slice(-6)} - ${o.clientName || o.entityName || "العميل"}`,
+      title: `طلبية سابقة #${oAny.orderNumber || String(o.id).slice(-6)} - ${o.clientName || o.entityName || "العميل"}`,
       subtitle: `القيمة: ${oAny.totalAmount || 0} ر.ي | الحالة: مسلّمة ومؤرشفة`,
       originalId: o.id,
       deletedAt: new Date().toISOString(),
@@ -1385,35 +2020,21 @@ async function clearAllArchivedOrdersFromDB(deletedBy = "د. بلال القيس
         clientName: o.clientName || o.entityName,
         phone: oAny.clientPhone || oAny.phone,
         totalAmount: oAny.totalAmount,
+        itemsCount: o.items?.length || 0,
         status: o.status
       },
       data: o
     });
   }
 
-  let deletedCount = 0;
-  if (isFirebaseEnabled && dbAdmin) {
-    try {
-      const snap = await dbAdmin.collection("orders").where("isArchived", "==", true).get();
-      const batch = dbAdmin.batch();
-      snap.forEach((doc) => {
-        batch.delete(doc.ref);
-        deletedCount++;
-      });
-      if (deletedCount > 0) {
-        await batch.commit();
-      }
-    } catch (e: any) {
-      console.warn("Firebase clear archived orders fallback:", e.message);
-    }
-  }
   const initialLen = db.orders.length;
-  db.orders = db.orders.filter((o) => !o.isArchived);
-  deletedCount = initialLen - db.orders.length;
-  if (deletedCount > 0) {
+  const archivedIdSet = new Set(allArchived.map((o) => o.id));
+  db.orders = db.orders.filter((o) => !o.isArchived && !archivedIdSet.has(o.id));
+  const localDeletedCount = initialLen - db.orders.length;
+  if (localDeletedCount > 0) {
     saveDB(db);
   }
-  return deletedCount;
+  return Math.max(fbDeletedCount, localDeletedCount, allArchived.length);
 }
 
 async function resetSystemInDB(): Promise<void> {
@@ -1473,9 +2094,19 @@ async function resetSystemInDB(): Promise<void> {
 async function fetchSettingsFromDB(): Promise<AppSettings> {
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      const doc = await dbAdmin.collection("settings").doc("app_config").get();
-      if (doc.exists) {
-        return { ...DEFAULT_SETTINGS, ...doc.data() as AppSettings };
+      const [publicDoc, secretDoc] = await Promise.all([
+        dbAdmin.collection("settings").doc("app_config").get(),
+        dbAdmin.collection("server_secrets").doc("app_config").get().catch(() => null),
+      ]);
+      if (publicDoc.exists || secretDoc?.exists) {
+        const publicData = (publicDoc.exists ? publicDoc.data() : {}) as Partial<AppSettings>;
+        const secretData = (secretDoc && secretDoc.exists ? secretDoc.data() : {}) as Partial<AppSettings>;
+        return {
+          ...DEFAULT_SETTINGS,
+          ...publicData,
+          ...(secretData.adminPasscodeHash ? { adminPasscodeHash: secretData.adminPasscodeHash } : {}),
+          ...(secretData.geminiWebhookSecret ? { geminiWebhookSecret: secretData.geminiWebhookSecret } : {}),
+        };
       }
     } catch (e: any) {
       console.warn("Firebase operation fallback (settings):", e.message);
@@ -1489,7 +2120,14 @@ async function fetchSettingsFromDB(): Promise<AppSettings> {
 async function saveSettingsToDB(settings: AppSettings): Promise<void> {
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      await dbAdmin.collection("settings").doc("app_config").set(settings, { merge: true });
+      const { adminPasscodeHash, geminiWebhookSecret, ...publicSettings } = settings;
+      await dbAdmin.collection("settings").doc("app_config").set(publicSettings, { merge: true });
+      const secretPatch: Record<string, string> = {};
+      if (adminPasscodeHash) secretPatch.adminPasscodeHash = adminPasscodeHash;
+      if (geminiWebhookSecret) secretPatch.geminiWebhookSecret = geminiWebhookSecret;
+      if (Object.keys(secretPatch).length > 0) {
+        await dbAdmin.collection("server_secrets").doc("app_config").set(secretPatch, { merge: true });
+      }
     } catch (e: any) {
       console.warn("Firebase operation fallback (save settings):", e.message);
       isFirebaseEnabled = false;
@@ -1513,34 +2151,135 @@ function cleanPhoneDigits(phoneStr: string): string {
   return s.replace(/\D/g, "");
 }
 
-export function isValidAdminSecret(pwd?: string): boolean {
-  if (!pwd) return false;
-  const input = pwd.trim();
-  const envSecret = (process.env.ADMIN_SECRET || process.env.APP_ADMIN_SECRET || "").trim();
-  const validSecrets = ["Mandoubk302344$", "Belal302344"];
-  if (envSecret && !validSecrets.includes(envSecret)) {
-    validSecrets.push(envSecret);
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(passcode.trim(), salt, 64).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyScryptPasscode(passcode: string, storedHash?: string): boolean {
+  if (!passcode || !storedHash || !storedHash.startsWith("scrypt:")) return false;
+  const parts = storedHash.split(":");
+  if (parts.length !== 3) return false;
+  const [, salt, hexDigest] = parts;
+  if (!salt || !hexDigest) return false;
+  try {
+    const derived = crypto.scryptSync(passcode.trim(), salt, 64);
+    const expected = Buffer.from(hexDigest, "hex");
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
   }
-  return validSecrets.includes(input);
+}
+
+function getEnvAdminSecret(): string {
+  const raw = (process.env.ADMIN_SECRET || process.env.APP_ADMIN_SECRET || "").trim();
+  if (!raw || raw === "YOUR_ADMIN_SECRET") return "";
+  return raw;
+}
+
+function isAdminPasscodeConfigured(settings?: AppSettings): boolean {
+  return Boolean(getEnvAdminSecret() || settings?.adminPasscodeHash);
+}
+
+export function isValidAdminSecret(pwd?: string, settings?: AppSettings): boolean {
+  if (!pwd || !pwd.trim()) return false;
+  const input = pwd.trim();
+  const envSecret = getEnvAdminSecret();
+  if (envSecret) {
+    const a = Buffer.from(input, "utf8");
+    const b = Buffer.from(envSecret, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  if (settings?.adminPasscodeHash) {
+    return verifyScryptPasscode(input, settings.adminPasscodeHash);
+  }
+  return false;
+}
+
+function sanitizePublicSettings(settings: AppSettings): AppSettings {
+  const { adminPasscodeHash: _h, geminiWebhookSecret: _w, ...safe } = settings;
+  return safe;
+}
+
+function sanitizePublicUser(user: User): User {
+  const { confirmationCode: _c, ...safe } = user;
+  return safe;
 }
 
 // --- AUTH API ---
 
+app.get("/api/auth/admin-setup-status", async (_req, res) => {
+  const settings = await fetchSettingsFromDB();
+  const envConfigured = Boolean(getEnvAdminSecret());
+  res.json({
+    requiresSetup: !isAdminPasscodeConfigured(settings),
+    envConfigured,
+  });
+});
+
+app.post("/api/auth/claim-admin", async (req, res) => {
+  const { passcode } = req.body || {};
+  const cleanPasscode = typeof passcode === "string" ? passcode.trim() : "";
+  if (cleanPasscode.length < 6) {
+    return res.status(400).json({ error: "يجب أن تتكون كلمة مرور المسؤول من 6 أحرف على الأقل." });
+  }
+
+  const settings = await fetchSettingsFromDB();
+  if (isAdminPasscodeConfigured(settings)) {
+    return res.status(403).json({ error: "تم إعداد كلمة مرور المسؤول مسبقاً ولا يمكن إعادة تعيينها من هذا المسار." });
+  }
+
+  const adminPasscodeHash = hashPasscode(cleanPasscode);
+  await saveSettingsToDB({ ...settings, adminPasscodeHash });
+
+  const adminUser: User = {
+    id: "u_rep",
+    email: "belalalqaisi55@gmail.com",
+    phone: "+967776600049",
+    name: "د/ بلال القيسي (المندوب الطبي والمسؤول)",
+    role: "rep",
+    entityName: "المكتب العلمي والمبيعات الطبية (الإدارة)",
+    location: "صنعاء / جميع المحافظات",
+    isApproved: true,
+    status: "approved",
+    createdAt: new Date().toISOString()
+  };
+  await saveUserToDB(adminUser);
+
+  const sessionToken = signAppSessionToken({
+    uid: adminUser.id,
+    role: "rep",
+    email: adminUser.email,
+    phone: adminUser.phone,
+  });
+
+  return res.json({ status: "success", user: adminUser, sessionToken });
+});
+
 app.post("/api/auth/login", async (req, res) => {
-  const { phone, email, password } = req.body;
+  const { phone, email, password } = req.body || {};
   const rawInput = String(phone || email || "").trim().toLowerCase();
   if (!rawInput) {
     return res.status(400).json({ error: "رقم الهاتف أو البريد الإلكتروني مطلوب" });
   }
 
   const inputDigits = cleanPhoneDigits(rawInput);
-  const isRepEmail = rawInput.includes("belalalqaisi55@gmail.com") || rawInput === "belalalqaisi55";
+  const isRepEmail = rawInput === "belalalqaisi55@gmail.com" || rawInput === "belalalqaisi55";
   const repDigits = "776600049";
   const isRepPhone = inputDigits.endsWith(repDigits);
   const isRep = isRepPhone || isRepEmail;
 
+  const settings = await fetchSettingsFromDB();
+
   if (isRep) {
-    if (password && !isValidAdminSecret(password)) {
+    if (!isAdminPasscodeConfigured(settings)) {
+      return res.status(403).json({
+        error: "لم يتم إعداد كلمة مرور المسؤول بعد. يمكنك إعدادها الآن لأول مرة أو تسجيل الدخول بحساب جوجل.",
+        requiresAdminSetup: true,
+      });
+    }
+    if (!isValidAdminSecret(password, settings)) {
       return res.status(401).json({ error: "كلمة المرور الخاصة بالمندوب المسؤول غير صحيحة" });
     }
     const adminUser: User = {
@@ -1556,7 +2295,13 @@ app.post("/api/auth/login", async (req, res) => {
       createdAt: new Date().toISOString()
     };
     await saveUserToDB(adminUser);
-    return res.json({ status: "success", user: adminUser });
+    const sessionToken = signAppSessionToken({
+      uid: adminUser.id,
+      role: "rep",
+      email: adminUser.email,
+      phone: adminUser.phone,
+    });
+    return res.json({ status: "success", user: adminUser, sessionToken });
   }
 
   if (!inputDigits && !rawInput.includes("@")) {
@@ -1565,9 +2310,13 @@ app.post("/api/auth/login", async (req, res) => {
 
   const users = await fetchAllUsersFromDB();
   
+  const normalizedEmail = rawInput.includes("@") ? rawInput : "";
   const user = users.find((u) => {
+    if (normalizedEmail && u.email && u.email.trim().toLowerCase() === normalizedEmail) {
+      return true;
+    }
     const uDigits = cleanPhoneDigits(u.phone);
-    if (!uDigits || uDigits.length < 6) return false;
+    if (!uDigits || uDigits.length < 6 || !inputDigits || inputDigits.length < 6) return false;
     if (uDigits === inputDigits) return true;
     if (inputDigits.length >= 8 && uDigits.length >= 8) {
       return inputDigits.slice(-8) === uDigits.slice(-8);
@@ -1576,30 +2325,40 @@ app.post("/api/auth/login", async (req, res) => {
   });
 
   if (user) {
-    if (user.role === "rep") {
-      if (!isValidAdminSecret(password)) {
+    if (user.role === "rep" || user.role === "admin") {
+      if (!isAdminPasscodeConfigured(settings)) {
+        return res.status(403).json({
+          error: "لم يتم إعداد كلمة مرور المسؤول بعد. يمكنك إعدادها الآن لأول مرة أو تسجيل الدخول بحساب جوجل.",
+          requiresAdminSetup: true,
+        });
+      }
+      if (!isValidAdminSecret(password, settings)) {
         return res.status(401).json({ error: "كلمة المرور الخاصة بالمندوب المسؤول غير صحيحة" });
       }
-      return res.json({ status: "success", user });
+      const sessionToken = signAppSessionToken({
+        uid: user.id,
+        role: user.role,
+        email: user.email,
+        phone: user.phone,
+      });
+      return res.json({ status: "success", user, sessionToken });
     }
 
     // Check account status
     if (user.status === "suspended") {
       return res.json({
         status: "suspended",
-        user,
+        user: sanitizePublicUser(user),
         error: "تم تعليق هذا الحساب مؤقتاً. يرجى التواصل مع المندوب د/ بلال القيسي للتفعيل."
       });
     }
 
-    const settings = await fetchSettingsFromDB();
-    
     // Check if unconfirmed / pending approval
     const isUnconfirmed = user.isApproved === false || user.status === "pending_approval";
     if (isUnconfirmed && settings.requireApprovalForNewClients) {
       return res.json({
         status: "pending_approval",
-        user,
+        user: sanitizePublicUser(user),
         message: "حسابك قيد المراجعة والتأكيد من قبل المندوب المسؤول د/ بلال القيسي."
       });
     }
@@ -1611,58 +2370,84 @@ app.post("/api/auth/login", async (req, res) => {
       await saveUserToDB(user);
     }
 
-    return res.json({ status: "success", user });
+    const sessionToken = signAppSessionToken({
+      uid: user.id,
+      role: user.role === "doctor" ? "doctor" : "pharmacy",
+      email: user.email,
+      phone: user.phone,
+    });
+    return res.json({ status: "success", user: sanitizePublicUser(user), sessionToken });
   } else {
-    return res.json({ status: "not_found", error: "رقم الهاتف غير مسجل مسبقاً بالتطبيق" });
+    return res.json({ status: "not_found", error: "رقم الهاتف أو البريد غير مسجل مسبقاً بالتطبيق" });
   }
 });
 
 app.post("/api/auth/register", async (req, res) => {
-  const { phone, name, role, entityName, location } = req.body;
+  const { id, phone, email, name, role, entityName, location } = req.body || {};
 
-  if (!phone || !name) {
-    return res.status(400).json({ error: "جميع الحقول الأساسية مطلوبة للتسجيل" });
+  const trimmedName = typeof name === "string" ? name.trim() : "";
+  const rawPhone = typeof phone === "string" ? phone.trim() : "";
+  const rawEmail = typeof email === "string" ? email.trim() : (rawPhone.includes("@") ? rawPhone : "");
+  const normalizedEmail = rawEmail.toLowerCase();
+  const hasValidEmail = normalizedEmail.includes("@") && normalizedEmail.includes(".");
+  const inputDigits = cleanPhoneDigits(rawPhone.includes("@") ? "" : rawPhone);
+  const hasValidPhone = inputDigits.length >= 6;
+
+  if (!trimmedName || (!hasValidPhone && !hasValidEmail)) {
+    return res.status(400).json({ error: "الاسم ورقم الهاتف أو البريد الإلكتروني الصحيح مطلوبان للتسجيل" });
   }
 
-  const inputDigits = cleanPhoneDigits(phone);
-  if (!inputDigits || inputDigits.length < 6) {
-    return res.status(400).json({ error: "يرجى إدخال رقم هاتف صحيح يتكون من 6 أرقام على الأقل" });
-  }
-
-  if (inputDigits.endsWith("776600049")) {
+  if (hasValidPhone && inputDigits.endsWith("776600049")) {
     return res.status(400).json({ error: "رقم هاتف المندوب المسؤول مسجل مسبقاً. يرجى تسجيل الدخول باستخدام كلمة المرور." });
+  }
+  if (hasValidEmail && (normalizedEmail === "belalalqaisi55@gmail.com" || normalizedEmail.startsWith("belalalqaisi55"))) {
+    return res.status(400).json({ error: "بريد المندوب المسؤول مسجل مسبقاً. يرجى تسجيل الدخول مباشرة." });
   }
 
   const users = await fetchAllUsersFromDB();
-  
-  const userExists = users.some((u) => {
-    const uDigits = cleanPhoneDigits(u.phone);
-    if (!uDigits || uDigits.length < 6) return false;
-    if (uDigits === inputDigits) return true;
-    if (inputDigits.length >= 8 && uDigits.length >= 8) {
-      return inputDigits.slice(-8) === uDigits.slice(-8);
+
+  const existingUser = users.find((u) => {
+    if (hasValidEmail && u.email && u.email.trim().toLowerCase() === normalizedEmail) {
+      return true;
+    }
+    if (hasValidPhone) {
+      const uDigits = cleanPhoneDigits(u.phone);
+      if (uDigits && uDigits.length >= 6) {
+        if (uDigits === inputDigits) return true;
+        if (inputDigits.length >= 8 && uDigits.length >= 8 && inputDigits.slice(-8) === uDigits.slice(-8)) {
+          return true;
+        }
+      }
     }
     return false;
   });
 
-  if (userExists) {
-    return res.status(400).json({ error: "رقم الهاتف مسجل مسبقاً بالتطبيق. يرجى تسجيل الدخول مباشرة بنفس الرقم بعد التأكيد." });
+  if (existingUser) {
+    return res.status(400).json({
+      error: "رقم الهاتف أو البريد الإلكتروني مسجل مسبقاً بالتطبيق. يرجى تسجيل الدخول مباشرة.",
+      user: existingUser
+    });
   }
 
   const settings = await fetchSettingsFromDB();
   const requiresApproval = settings.requireApprovalForNewAccounts !== undefined ? settings.requireApprovalForNewAccounts : settings.requireApprovalForNewClients;
-  
+
   // Security: Public registration can only be client (pharmacy or doctor), never rep
   const clientRole: "pharmacy" | "doctor" = role === "doctor" ? "doctor" : "pharmacy";
   const randomCode = String(Math.floor(1000 + Math.random() * 9000));
+  const safeId =
+    typeof id === "string" && id.trim() && id.trim() !== "u_rep" && /^[a-zA-Z0-9_\-]+$/.test(id.trim())
+      ? id.trim()
+      : "u_" + Math.random().toString(36).substr(2, 9);
 
   const newUser: User = {
-    id: "u_" + Math.random().toString(36).substr(2, 9),
-    phone: phone.trim(),
-    name: name.trim(),
+    id: safeId,
+    phone: hasValidPhone ? rawPhone : (hasValidEmail ? rawEmail : ""),
+    ...(hasValidEmail ? { email: rawEmail } : {}),
+    name: trimmedName,
     role: clientRole,
-    entityName: entityName ? entityName.trim() : "",
-    location: location ? location.trim() : "",
+    entityName: entityName ? String(entityName).trim() : "",
+    location: location ? String(location).trim() : "",
     isApproved: !requiresApproval,
     status: requiresApproval ? "pending_approval" : "approved",
     confirmationCode: randomCode,
@@ -1671,10 +2456,66 @@ app.post("/api/auth/register", async (req, res) => {
 
   await saveUserToDB(newUser);
 
+  // Create immediate in-app notification & optional push for the representative (u_rep)
+  const roleLabel = clientRole === "doctor" ? "طبيب / عيادة 🩺" : "صيدلية 🏥";
+  const contactSummary = [
+    hasValidPhone ? `📱 ${newUser.phone}` : "",
+    hasValidEmail ? `📧 ${newUser.email}` : ""
+  ].filter(Boolean).join(" | ");
+
+  const regNotif: Notification = {
+    id: "n_reg_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+    title: `طلب تسجيل جديد (${roleLabel}): ${newUser.entityName || newUser.name}`,
+    message: `المسؤول: ${newUser.name}${contactSummary ? ` • ${contactSummary}` : ""}${newUser.location ? ` • 📍 ${newUser.location}` : ""}${requiresApproval ? ` • 🔑 رمز التأكيد: ${randomCode}` : ""}`,
+    type: "target",
+    targetClientId: "u_rep",
+    targetClientName: "د/ بلال القيسي (طلب تسجيل بانتظار التأكيد)",
+    createdAt: new Date().toISOString()
+  };
+
+  try {
+    await saveNotificationToDB(regNotif);
+    void sendFcmNotificationToUsers({
+      title: regNotif.title,
+      body: regNotif.message,
+      targetClientId: "u_rep",
+      data: {
+        type: "new_registration",
+        userId: newUser.id,
+        role: clientRole,
+        notification_id: regNotif.id
+      }
+    }).catch(() => {});
+  } catch (notifErr: any) {
+    console.warn("Registration notification persist notice:", notifErr?.message || notifErr);
+  }
+
+  await notifyTelegramSafely(
+    [
+      `🆕 ${regNotif.title}`,
+      `👤 المسؤول: ${newUser.name}`,
+      contactSummary ? `📞 التواصل: ${contactSummary}` : "",
+      newUser.location ? `📍 الموقع: ${newUser.location}` : "",
+      requiresApproval ? `🔑 رمز التأكيد: ${randomCode}` : "✅ تم التفعيل تلقائياً"
+    ]
+      .filter(Boolean)
+      .join("\n")
+  );
+
+  const sessionToken = !requiresApproval
+    ? signAppSessionToken({
+        uid: newUser.id,
+        role: clientRole,
+        email: newUser.email,
+        phone: newUser.phone,
+      })
+    : undefined;
+
   res.json({
     success: true,
-    user: newUser,
+    user: sanitizePublicUser(newUser),
     requiresApproval,
+    ...(sessionToken ? { sessionToken } : {}),
     message: requiresApproval
       ? "تم تسجيل طلب انضمامك بنجاح. حسابك بانتظار التأكيد والاعتماد من قبل د/ بلال القيسي."
       : "تم إنشاء وتفعيل حسابك بنجاح."
@@ -1682,18 +2523,23 @@ app.post("/api/auth/register", async (req, res) => {
 });
 
 app.post("/api/auth/verify-code", async (req, res) => {
-  const { phone, code } = req.body;
-  if (!phone || !code) {
-    return res.status(400).json({ error: "رقم الهاتف ورمز التأكيد مطلوبان" });
+  const { phone, email, code } = req.body || {};
+  const rawContact = String(phone || email || "").trim();
+  if (!rawContact || !code) {
+    return res.status(400).json({ error: "رقم الهاتف أو البريد ورمز التأكيد مطلوبان" });
   }
 
-  const inputDigits = cleanPhoneDigits(phone);
+  const inputDigits = cleanPhoneDigits(rawContact.includes("@") ? "" : rawContact);
+  const lowerContact = rawContact.toLowerCase();
   const inputCode = String(code).trim();
   const users = await fetchAllUsersFromDB();
 
   const user = users.find((u) => {
+    if (lowerContact.includes("@") && u.email && u.email.trim().toLowerCase() === lowerContact) {
+      return true;
+    }
     const uDigits = cleanPhoneDigits(u.phone);
-    if (!uDigits || uDigits.length < 6) return false;
+    if (!uDigits || uDigits.length < 6 || !inputDigits || inputDigits.length < 6) return false;
     if (uDigits === inputDigits) return true;
     if (inputDigits.length >= 8 && uDigits.length >= 8) {
       return inputDigits.slice(-8) === uDigits.slice(-8);
@@ -1705,12 +2551,26 @@ app.post("/api/auth/verify-code", async (req, res) => {
     return res.status(404).json({ error: "الحساب غير موجود" });
   }
 
-  // Master confirmation bypass code 3023 or the user's generated confirmationCode
-  if (user.confirmationCode === inputCode || inputCode === "3023") {
+  const settings = await fetchSettingsFromDB();
+  if (
+    (user.confirmationCode && user.confirmationCode === inputCode) ||
+    isValidAdminSecret(inputCode, settings)
+  ) {
     user.isApproved = true;
     user.status = "approved";
     await saveUserToDB(user);
-    return res.json({ success: true, user, message: "تم تأكيد واعتماد الحساب بنجاح!" });
+    const sessionToken = signAppSessionToken({
+      uid: user.id,
+      role: user.role === "rep" || user.role === "admin" || user.role === "doctor" ? user.role : "pharmacy",
+      email: user.email,
+      phone: user.phone,
+    });
+    return res.json({
+      success: true,
+      user: sanitizePublicUser(user),
+      sessionToken,
+      message: "تم تأكيد واعتماد الحساب بنجاح!",
+    });
   }
 
   return res.status(400).json({ error: "رمز التأكيد المدخل غير مطابق. يرجى التواصل مع المندوب د/ بلال القيسي." });
@@ -1720,7 +2580,7 @@ app.post("/api/auth/verify-code", async (req, res) => {
 
 app.get("/api/settings", async (req, res) => {
   const settings = await fetchSettingsFromDB();
-  res.json(settings);
+  res.json(sanitizePublicSettings(settings));
 });
 
 // Direct APK Download Endpoint
@@ -1743,20 +2603,22 @@ app.get("/api/download/apk", (req, res) => {
   res.send(buffer);
 });
 
-app.post("/api/settings", async (req, res) => {
+app.post("/api/settings", requirePrivileged, async (req, res) => {
   const current = await fetchSettingsFromDB();
   const updated: AppSettings = {
+    ...current,
     requireApprovalForNewClients: req.body.requireApprovalForNewClients !== undefined ? Boolean(req.body.requireApprovalForNewClients) : current.requireApprovalForNewClients,
     requireApprovalForNewAccounts: req.body.requireApprovalForNewAccounts !== undefined ? Boolean(req.body.requireApprovalForNewAccounts) : (current.requireApprovalForNewAccounts !== undefined ? current.requireApprovalForNewAccounts : current.requireApprovalForNewClients),
     singlePhonePerDevice: req.body.singlePhonePerDevice !== undefined ? Boolean(req.body.singlePhonePerDevice) : current.singlePhonePerDevice,
     autoApproveKnownNumbers: req.body.autoApproveKnownNumbers !== undefined ? Boolean(req.body.autoApproveKnownNumbers) : current.autoApproveKnownNumbers,
     enableVisitTracking: req.body.enableVisitTracking !== undefined ? Boolean(req.body.enableVisitTracking) : (current.enableVisitTracking ?? true),
     drProfileAvatar: req.body.drProfileAvatar !== undefined ? String(req.body.drProfileAvatar) : (current.drProfileAvatar || ""),
-    productCategories: Array.isArray(req.body.productCategories) ? req.body.productCategories.map(String) : current.productCategories
+    productCategories: Array.isArray(req.body.productCategories) ? req.body.productCategories.map(String) : current.productCategories,
+    categoryColors: req.body.categoryColors ? req.body.categoryColors : current.categoryColors
   };
 
   await saveSettingsToDB(updated);
-  res.json({ success: true, settings: updated });
+  res.json({ success: true, settings: sanitizePublicSettings(updated) });
 });
 
 app.get("/api/admin/dr-avatar", async (req, res) => {
@@ -1764,8 +2626,8 @@ app.get("/api/admin/dr-avatar", async (req, res) => {
   res.json({ drProfileAvatar: settings.drProfileAvatar || "" });
 });
 
-app.post("/api/admin/dr-avatar", async (req, res) => {
-  const { avatar } = req.body;
+app.post("/api/admin/dr-avatar", requirePrivileged, async (req, res) => {
+  const { avatar } = req.body || {};
   const current = await fetchSettingsFromDB();
   const updated: AppSettings = { ...current, drProfileAvatar: avatar || "" };
   await saveSettingsToDB(updated);
@@ -1774,13 +2636,18 @@ app.post("/api/admin/dr-avatar", async (req, res) => {
 
 // --- USERS / CLIENTS MANAGEMENT API ---
 
-app.get("/api/users", async (req, res) => {
-  const users = await fetchAllUsersFromDB();
-  res.json(users);
+app.get("/api/users", requirePrivileged, async (req, res) => {
+  try {
+    const users = await fetchAllUsersFromDB();
+    res.json(users);
+  } catch (err: any) {
+    console.warn("/api/users error, falling back to local store:", err?.message || err);
+    res.json(getDB().users || []);
+  }
 });
 
-app.post("/api/users/batch-import", async (req, res) => {
-  const { clients } = req.body;
+app.post("/api/users/batch-import", requirePrivileged, async (req, res) => {
+  const { clients } = req.body || {};
   if (!clients || !Array.isArray(clients)) {
     return res.status(400).json({ error: "قائمة العملاء غير صالحة" });
   }
@@ -1830,9 +2697,9 @@ app.post("/api/users/batch-import", async (req, res) => {
   });
 });
 
-app.put("/api/users/:id/status", async (req, res) => {
+app.put("/api/users/:id/status", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { isApproved, status } = req.body;
+  const { isApproved, status } = req.body || {};
 
   const users = await fetchAllUsersFromDB();
   const existing = users.find((u) => u.id === id);
@@ -1854,12 +2721,36 @@ app.put("/api/users/:id/status", async (req, res) => {
   res.json({ success: true, user: existing });
 });
 
-app.put("/api/users/:id", async (req, res) => {
+app.put("/api/users/:id/permissions", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { phone, name, role, entityName, location, isApproved, status, avatar } = req.body;
+  const rawPerms = req.body?.permissions || req.body || {};
 
-  if (!phone || !name) {
-    return res.status(400).json({ error: "اسم العميل ورقم الهاتف مطلوبان" });
+  const users = await fetchAllUsersFromDB();
+  const existing = users.find((u) => u.id === id);
+
+  if (!existing) {
+    return res.status(404).json({ error: "العميل غير موجود" });
+  }
+
+  const normalizedPermissions: UserPermissions = {
+    canAccessStockReports: rawPerms.canAccessStockReports !== false,
+    canReceiveTargetedNotifications: rawPerms.canReceiveTargetedNotifications !== false,
+    canExportReports: rawPerms.canExportReports !== false,
+    canViewVisits: rawPerms.canViewVisits !== false,
+    canViewAgreements: rawPerms.canViewAgreements !== false,
+  };
+
+  existing.permissions = normalizedPermissions;
+  await saveUserToDB(existing);
+  res.json({ success: true, user: existing, permissions: normalizedPermissions });
+});
+
+app.put("/api/users/:id", requirePrivileged, async (req, res) => {
+  const { id } = req.params;
+  const { phone, email, name, role, entityName, location, isApproved, status, avatar, permissions } = req.body || {};
+
+  if ((!phone && !email) || !name) {
+    return res.status(400).json({ error: "اسم العميل ورقم الهاتف أو البريد مطلوبان" });
   }
 
   const users = await fetchAllUsersFromDB();
@@ -1867,14 +2758,16 @@ app.put("/api/users/:id", async (req, res) => {
   
   const updatedUser: User = {
     id,
-    phone: phone.trim(),
-    name: name.trim(),
+    phone: phone ? String(phone).trim() : (existing ? existing.phone : ""),
+    ...(email || existing?.email ? { email: email ? String(email).trim() : existing?.email } : {}),
+    name: String(name).trim(),
     role: role || (existing ? existing.role : "pharmacy"),
-    entityName: entityName ? entityName.trim() : (existing ? existing.entityName : ""),
-    location: location ? location.trim() : (existing ? existing.location : ""),
+    entityName: entityName ? String(entityName).trim() : (existing ? existing.entityName : ""),
+    location: location ? String(location).trim() : (existing ? existing.location : ""),
     avatar: avatar !== undefined ? avatar : (existing ? existing.avatar : ""),
     isApproved: isApproved !== undefined ? isApproved : (existing ? existing.isApproved : true),
     status: status || (existing ? existing.status : "approved"),
+    ...(permissions || existing?.permissions ? { permissions: permissions || existing?.permissions } : {}),
     createdAt: existing ? existing.createdAt : new Date().toISOString()
   };
 
@@ -1882,7 +2775,7 @@ app.put("/api/users/:id", async (req, res) => {
   res.json({ success: true, user: updatedUser });
 });
 
-app.delete("/api/users", async (req, res) => {
+app.delete("/api/users", requirePrivileged, async (req, res) => {
   const deletedBy = (req.query.deletedBy as string) || (req.body?.deletedBy as string) || "د. بلال القيسي";
   const db = getDB();
   const nonRepUsers = db.users.filter((u) => u.id !== "u_rep" && u.role !== "rep");
@@ -1934,11 +2827,28 @@ app.delete("/api/users", async (req, res) => {
   return res.json({ success: true, count: count || (initialCount - db.users.length) });
 });
 
-async function deleteClientFromDB(id: string, deletedBy = "د. بلال القيسي"): Promise<boolean> {
+async function deleteClientFromDB(id: string, deletedBy = "د. بلال القيسي", phone?: string): Promise<boolean> {
   const db = getDB();
-  const idx = db.users.findIndex((u) => u.id === id || u.phone === id);
-  if (idx !== -1) {
-    const client = db.users[idx];
+  const cleanTargetPhone = phone ? cleanPhoneDigits(phone) : "";
+  const isTargetMatch = (u: User) => {
+    if (u.role === "rep" || u.id === "u_rep") return false;
+    if (u.id === id || u.phone === id) return true;
+    if (phone && u.phone === phone) return true;
+    if (cleanTargetPhone && cleanTargetPhone.length >= 6) {
+      const uDigits = cleanPhoneDigits(u.phone || "");
+      if (uDigits === cleanTargetPhone) return true;
+      if (uDigits.length >= 8 && cleanTargetPhone.length >= 8 && uDigits.slice(-8) === cleanTargetPhone.slice(-8)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const matches = db.users.filter(isTargetMatch);
+  let deletedFromFirestore = false;
+
+  if (matches.length > 0) {
+    const client = matches[0];
     await addTrashItemToDB({
       id: `trash_client_${client.id}_${Date.now()}`,
       itemType: "client",
@@ -1961,42 +2871,58 @@ async function deleteClientFromDB(id: string, deletedBy = "د. بلال القي
     });
 
     if (isFirebaseEnabled && dbAdmin) {
-      try {
-        await dbAdmin.collection("users").doc(client.id).delete();
-      } catch (e: any) {
-        console.warn("Firestore delete user error:", e.message);
+      for (const m of matches) {
+        try {
+          await dbAdmin.collection("users").doc(m.id).delete();
+          deletedFromFirestore = true;
+        } catch (e: any) {
+          console.warn("Firestore delete user error:", e.message);
+        }
       }
     }
 
-    db.users.splice(idx, 1);
+    const matchedIds = new Set(matches.map((m) => m.id));
+    db.users = db.users.filter((u) => !matchedIds.has(u.id) && !isTargetMatch(u));
     saveDB(db);
     return true;
   }
-  return false;
+
+  if (isFirebaseEnabled && dbAdmin) {
+    try {
+      await dbAdmin.collection("users").doc(id).delete();
+      deletedFromFirestore = true;
+    } catch (e: any) {
+      console.warn("Firestore direct delete user error:", e.message);
+    }
+  }
+
+  return deletedFromFirestore;
 }
 
-app.delete("/api/users/:id", async (req, res) => {
+app.delete("/api/users/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
+  const phone = (req.query.phone as string) || (req.body?.phone as string) || undefined;
   const deletedBy = (req.query.deletedBy as string) || (req.body?.deletedBy as string) || "د. بلال القيسي";
-  const success = await deleteClientFromDB(id, deletedBy);
+  const success = await deleteClientFromDB(id, deletedBy, phone);
   return res.json({ success });
 });
 
-app.delete("/api/clients/:id", async (req, res) => {
+app.delete("/api/clients/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
+  const phone = (req.query.phone as string) || (req.body?.phone as string) || undefined;
   const deletedBy = (req.query.deletedBy as string) || (req.body?.deletedBy as string) || "د. بلال القيسي";
-  const success = await deleteClientFromDB(id, deletedBy);
+  const success = await deleteClientFromDB(id, deletedBy, phone);
   return res.json({ success });
 });
 
 // ---------------- ADMIN TRASH & RECYCLE BIN ARCHIVE API ROUTES ----------------
 
-app.get("/api/trash", async (req, res) => {
+app.get("/api/trash", requirePrivileged, async (req, res) => {
   const list = await fetchTrashArchiveFromDB();
   res.json({ success: true, items: list, count: list.length });
 });
 
-app.post("/api/trash", async (req, res) => {
+app.post("/api/trash", requirePrivileged, async (req, res) => {
   const item = req.body;
   if (!item || !item.itemType || !item.originalId) {
     return res.status(400).json({ error: "بيانات المحذوفات غير مكتملة" });
@@ -2016,7 +2942,7 @@ app.post("/api/trash", async (req, res) => {
   res.json({ success: true, item: trashItem, message: "تمت أرشفة العنصر في سلة المحذوفات بنجاح" });
 });
 
-app.post("/api/trash/:id/restore", async (req, res) => {
+app.post("/api/trash/:id/restore", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const result = await restoreTrashItemInDB(id);
   if (!result.success) {
@@ -2025,13 +2951,13 @@ app.post("/api/trash/:id/restore", async (req, res) => {
   res.json(result);
 });
 
-app.delete("/api/trash/:id", async (req, res) => {
+app.delete("/api/trash/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   await deleteTrashItemFromDB(id);
   res.json({ success: true, message: "تم حذف العنصر نهائياً من الأرشيف" });
 });
 
-app.delete("/api/trash", async (req, res) => {
+app.delete("/api/trash", requirePrivileged, async (req, res) => {
   const { itemType } = req.query;
   const count = await clearTrashArchiveFromDB(itemType as string);
   res.json({ success: true, count, message: `تم إفراغ سلة المحذوفات وحذف ${count} عنصر نهائياً` });
@@ -2045,8 +2971,8 @@ app.get("/api/products", async (req, res) => {
 });
 
 // Add a new product (by Representative)
-app.post("/api/products", async (req, res) => {
-  const { id, name, description, category, price, unit, bonus, image, imageUrl, activeIngredient, dosageForm, barcode, qrCode } = req.body;
+app.post("/api/products", requirePrivileged, async (req, res) => {
+  const { id, name, description, category, price, unit, bonus, image, imageUrl, activeIngredient, dosageForm, barcode, qrCode } = req.body || {};
 
   if (!name || !price) {
     return res.status(400).json({ error: "اسم الصنف وسعر الصنف مطلوبان" });
@@ -2074,10 +3000,78 @@ app.post("/api/products", async (req, res) => {
   res.json({ success: true, product: newProduct });
 });
 
+// Batch update product categories (by Representative / Gemini AI Auto-Classification)
+app.put("/api/products/batch-categories", requirePrivileged, async (req, res) => {
+  const { updates, newCategories } = req.body || {};
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return res.status(400).json({ error: "قائمة التحديثات مطلوبة." });
+  }
+
+  const updateMap = new Map<string, { category: string; activeIngredient?: string }>();
+  const usedCategories = new Set<string>();
+  for (const item of updates) {
+    if (item && typeof item.id === "string" && typeof item.category === "string" && item.category.trim()) {
+      const cat = item.category.trim();
+      usedCategories.add(cat);
+      updateMap.set(item.id, {
+        category: cat,
+        activeIngredient:
+          typeof item.activeIngredient === "string" && item.activeIngredient.trim()
+            ? item.activeIngredient.trim()
+            : undefined,
+      });
+    }
+  }
+
+  if (updateMap.size === 0) {
+    return res.status(400).json({ error: "لا توجد تحديثات صالحة للتطبيق." });
+  }
+
+  const existingProducts = await fetchProductsFromDB();
+  const updatedProducts: Product[] = [];
+
+  for (const prod of existingProducts) {
+    const patch = updateMap.get(prod.id);
+    if (!patch) continue;
+    const updatedProduct: Product = {
+      ...prod,
+      category: patch.category,
+      ...(patch.activeIngredient && !prod.activeIngredient
+        ? { activeIngredient: patch.activeIngredient }
+        : {}),
+    };
+    await saveProductToDB(updatedProduct);
+    updatedProducts.push(updatedProduct);
+  }
+
+  // Persist any newly approved categories into app_config settings
+  const currentSettings = await fetchSettingsFromDB();
+  const existingCats = Array.isArray(currentSettings.productCategories) && currentSettings.productCategories.length > 0
+    ? currentSettings.productCategories
+    : DEFAULT_CATALOG_CATEGORIES;
+  const extraNewCats = Array.isArray(newCategories)
+    ? newCategories.map((c: any) => String(c || "").trim()).filter(Boolean)
+    : [];
+  const mergedCategories = Array.from(new Set([...existingCats, ...extraNewCats, ...Array.from(usedCategories)]));
+  if (mergedCategories.length > existingCats.length) {
+    await saveSettingsToDB({
+      ...currentSettings,
+      productCategories: mergedCategories,
+    });
+  }
+
+  res.json({
+    success: true,
+    updatedCount: updatedProducts.length,
+    products: updatedProducts,
+    updatedCategories: mergedCategories,
+  });
+});
+
 // Update product (by Representative)
-app.put("/api/products/:id", async (req, res) => {
+app.put("/api/products/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { name, description, category, price, unit, bonus, image, imageUrl, activeIngredient, dosageForm, barcode, qrCode } = req.body;
+  const { name, description, category, price, unit, bonus, image, imageUrl, activeIngredient, dosageForm, barcode, qrCode } = req.body || {};
 
   const existingProducts = await fetchProductsFromDB();
   const existing = existingProducts.find((p) => p.id === id);
@@ -2104,7 +3098,7 @@ app.put("/api/products/:id", async (req, res) => {
 });
 
 // Delete product
-app.delete("/api/products/:id", async (req, res) => {
+app.delete("/api/products/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const success = await deleteProductFromDB(id);
 
@@ -2119,37 +3113,51 @@ app.delete("/api/products/:id", async (req, res) => {
 // --- STOCK REPORTS API ---
 
 // Batch submit stock remaining levels
-app.post("/api/stock-reports", async (req, res) => {
-  const { clientId, clientName, entityName, reports } = req.body;
+app.post("/api/stock-reports", requireAuth, async (req, res) => {
+  const { clientId, clientName, entityName, reports } = req.body || {};
+  const effectiveClientId = (req as any).isPrivileged ? clientId : (req as any).authUid;
 
-  if (!clientId || !reports || !Array.isArray(reports)) {
+  if (!effectiveClientId || !reports || !Array.isArray(reports)) {
     return res.status(400).json({ error: "معلومات الجرد غير مكتملة" });
   }
 
-  await saveStockReportToDB(clientId, clientName, entityName, reports);
+  await saveStockReportToDB(effectiveClientId, clientName, entityName, reports);
+
+  await notifyTelegramSafely(
+    [
+      "📊 جرد مخزون جديد",
+      `🏥 الجهة: ${entityName || clientName || effectiveClientId}`,
+      `👤 العميل: ${clientName || "غير محدد"}`,
+      `📦 عدد الأصناف المبلّغ عنها: ${reports.length}`
+    ].join("\n")
+  );
+
   res.json({ success: true, message: "تم تسجيل وتحديث المخزون بنجاح" });
 });
 
 // Get stock reports
-app.get("/api/stock-reports", async (req, res) => {
+app.get("/api/stock-reports", requireAuth, async (req, res) => {
   const { clientId } = req.query;
-  const reports = await fetchStockReportsFromDB(clientId as string);
+  const scopedClientId = (req as any).isPrivileged ? (clientId as string) : (req as any).authUid;
+  const reports = await fetchStockReportsFromDB(scopedClientId);
   res.json(reports);
 });
 
 
 // --- ORDERS API ---
 
-app.post("/api/orders", async (req, res) => {
-  const { clientId, clientName, entityName, items } = req.body;
+app.post("/api/orders", requireAuth, async (req, res) => {
+  const { clientId, clientName, entityName, items, id: customId } = req.body || {};
+  const isPrivileged = Boolean((req as any).isPrivileged);
+  const effectiveClientId = isPrivileged ? clientId : (req as any).authUid;
 
-  if (!clientId || !items || !Array.isArray(items) || items.length === 0) {
+  if (!effectiveClientId || !items || !Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: "الرجاء تحديد الأصناف والكميات لإنشاء الطلب" });
   }
 
   const newOrder: Order = {
-    id: "ord_" + Math.random().toString(36).substr(2, 9),
-    clientId,
+    id: customId || req.body.id || ("ord_" + Math.random().toString(36).substr(2, 9)),
+    clientId: effectiveClientId,
     clientName: clientName || "عميل غير معروف",
     entityName: entityName || "منشأة غير معروفة",
     items: items.map((item: any) => ({
@@ -2158,52 +3166,109 @@ app.post("/api/orders", async (req, res) => {
       quantity: Number(item.quantity),
       price: item.price || "غير محدد"
     })),
-    status: "pending",
-    createdAt: new Date().toISOString()
+    status: isPrivileged ? (req.body.status || "pending") : "pending",
+    notes: req.body.notes,
+    createdAt: req.body.createdAt || new Date().toISOString()
   };
 
   await saveOrderToDB(newOrder);
 
+  const itemsPreview = newOrder.items
+    .slice(0, 6)
+    .map((item) => `• ${item.productName || item.productId} × ${item.quantity}`)
+    .join("\n");
+  const extraItemsNote = newOrder.items.length > 6 ? `\n... (+${newOrder.items.length - 6} أصناف أخرى)` : "";
+
+  await notifyTelegramSafely(
+    [
+      `🛒 طلبية جديدة (${newOrder.id})`,
+      `🏥 الجهة: ${newOrder.entityName}`,
+      `👤 العميل: ${newOrder.clientName}`,
+      `📦 الأصناف (${newOrder.items.length}):`,
+      `${itemsPreview}${extraItemsNote}`,
+      newOrder.notes ? `📝 ملاحظات: ${newOrder.notes}` : ""
+    ]
+      .filter(Boolean)
+      .join("\n")
+  );
+
   res.json({ success: true, order: newOrder });
 });
 
-app.get("/api/orders", async (req, res) => {
+app.get("/api/orders", requireAuth, async (req, res) => {
   const { clientId } = req.query;
-  const orders = await fetchOrdersFromDB(clientId as string);
+  const scopedClientId = (req as any).isPrivileged ? (clientId as string) : (req as any).authUid;
+  const orders = await fetchOrdersFromDB(scopedClientId);
   res.json(orders);
 });
 
-app.patch("/api/orders/:id", async (req, res) => {
+app.patch("/api/orders/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { status, isArchived } = req.body; // pending, approved, completed, cancelled
+  const { status, isArchived, order: clientOrder } = req.body || {}; // pending, approved, completed, cancelled
 
   if (!status && isArchived === undefined) {
     return res.status(400).json({ error: "حالة الطلب أو حالة الأرشفة مطلوبة" });
   }
 
-  let order;
-  if (isArchived !== undefined) {
-    order = await archiveOrderInDB(id, isArchived !== false);
-  } else {
-    order = await updateOrderStatusInDB(id, status);
-  }
+  console.log(`PATCH /api/orders/${id} called with status: ${status}, isArchived: ${isArchived}`);
 
-  if (!order) {
-    return res.status(404).json({ error: "الطلب غير موجود" });
-  }
+  try {
+    let order;
+    if (isArchived !== undefined) {
+      order = await archiveOrderInDB(id, isArchived !== false, clientOrder);
+    } else {
+      order = await updateOrderStatusInDB(id, status, clientOrder);
+    }
 
-  res.json({ success: true, order });
+    if (!order) {
+      // Upsert fallback so order status update never fails
+      const now = new Date().toISOString();
+      const db = getDB();
+      const fallbackOrder: Order = clientOrder || {
+        id,
+        clientId: req.body.clientId || "unknown",
+        clientName: req.body.clientName || "عميل",
+        entityName: req.body.entityName || "منشأة",
+        items: req.body.items || [],
+        status: status as any,
+        createdAt: now
+      };
+      fallbackOrder.id = id;
+      fallbackOrder.status = status as any;
+      fallbackOrder.updatedAt = now;
+      if (status !== "pending" && !fallbackOrder.respondedAt) {
+        fallbackOrder.respondedAt = now;
+      }
+      if (status === "approved" && !fallbackOrder.approvedAt) {
+        fallbackOrder.approvedAt = now;
+      }
+      if (status === "completed" && !fallbackOrder.completedAt) {
+        fallbackOrder.completedAt = now;
+      }
+      db.orders.unshift(fallbackOrder);
+      saveDB(db);
+      order = fallbackOrder;
+    }
+
+    console.log(`PATCH /api/orders/${id} resolved order:`, order?.id, order?.status);
+    res.json({ success: true, order });
+  } catch (err: any) {
+    console.error(`PATCH /api/orders/${id} error:`, err);
+    res.status(500).json({ error: "فشل تحديث الطلب في قاعدة البيانات", details: err.message });
+  }
 });
 
-app.post("/api/orders/archive-completed", async (req, res) => {
-  const count = await archiveAllCompletedOrdersInDB();
+app.post("/api/orders/archive-completed", requirePrivileged, async (req, res) => {
+  const clientOrders = Array.isArray(req.body?.orders) ? req.body.orders : undefined;
+  const count = await archiveAllCompletedOrdersInDB(clientOrders);
   res.json({ success: true, count, message: `تم نقل ${count} طلبية مسلمة إلى الأرشيف بنجاح` });
 });
 
-app.patch("/api/orders/:id/archive", async (req, res) => {
+app.patch("/api/orders/:id/archive", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const isArchived = req.body?.isArchived !== false;
-  const order = await archiveOrderInDB(id, isArchived);
+  const clientOrder = req.body?.order;
+  const order = await archiveOrderInDB(id, isArchived, clientOrder);
   if (!order) {
     return res.status(404).json({ error: "الطلب غير موجود" });
   }
@@ -2214,9 +3279,10 @@ app.patch("/api/orders/:id/archive", async (req, res) => {
   });
 });
 
-app.delete("/api/orders/:id", async (req, res) => {
+app.delete("/api/orders/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const success = await deleteOrderFromDB(id);
+  const clientOrder = req.body?.order;
+  const success = await deleteOrderFromDB(id, "د. بلال القيسي", clientOrder);
   if (!success) {
     return res.status(404).json({ error: "الطلب غير موجود أو تعذر حذفه" });
   }
@@ -2224,9 +3290,9 @@ app.delete("/api/orders/:id", async (req, res) => {
 });
 
 // Send Order Status Update via Email Notification
-app.post("/api/orders/:id/email-update", async (req, res) => {
+app.post("/api/orders/:id/email-update", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { recipientEmail, recipientName, entityName, status, subject, message, repName, repPhone } = req.body;
+  const { recipientEmail, recipientName, entityName, status, subject, message, repName, repPhone } = req.body || {};
 
   if (!recipientEmail || typeof recipientEmail !== "string" || !recipientEmail.includes("@")) {
     return res.status(400).json({ error: "يرجى إدخال عنوان بريد إلكتروني صالح للعميل" });
@@ -2265,8 +3331,9 @@ app.post("/api/orders/:id/email-update", async (req, res) => {
   });
 });
 
-app.post("/api/orders/archive/clear", async (req, res) => {
-  const count = await clearAllArchivedOrdersFromDB();
+app.post("/api/orders/archive/clear", requirePrivileged, async (req, res) => {
+  const clientArchivedOrders = Array.isArray(req.body?.orders) ? req.body.orders : undefined;
+  const count = await clearAllArchivedOrdersFromDB("د. بلال القيسي", clientArchivedOrders);
   res.json({ success: true, count, message: `تم إفراغ الأرشيف وحذف ${count} طلبية نهائياً` });
 });
 
@@ -2322,11 +3389,14 @@ async function saveVisitToDB(visit: Visit): Promise<void> {
 async function fetchNotificationsFromDB(clientId?: string): Promise<Notification[]> {
   if (isFirebaseEnabled && dbAdmin) {
     try {
-      const snap = await dbAdmin.collection("notifications").get();
+      const snap = (await Promise.race([
+        dbAdmin.collection("notifications").get(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore notifications fetch timeout")), 2500))
+      ])) as any;
       const list: Notification[] = [];
-      snap.forEach((doc) => {
+      snap.forEach((doc: any) => {
         const notif = doc.data() as Notification;
-        if (!clientId || notif.type === "broadcast" || notif.targetClientId === clientId) {
+        if ((!clientId || notif.type === "broadcast" || notif.targetClientId === clientId) && !notif.isArchived) {
           list.push(notif);
         }
       });
@@ -2339,7 +3409,7 @@ async function fetchNotificationsFromDB(clientId?: string): Promise<Notification
   }
   const db = getDB();
   const list = db.notifications || [];
-  const filtered = clientId ? list.filter((n) => n.type === "broadcast" || n.targetClientId === clientId) : list;
+  const filtered = (clientId ? list.filter((n) => n.type === "broadcast" || n.targetClientId === clientId) : list).filter(n => !n.isArchived);
   return filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
@@ -2359,16 +3429,197 @@ async function saveNotificationToDB(notif: Notification): Promise<void> {
   saveDB(db);
 }
 
+async function registerUserFcmToken(userId: string, token: string): Promise<void> {
+  const cleanToken = token.trim();
+  if (!cleanToken) return;
+  const now = new Date().toISOString();
+
+  if (isFirebaseEnabled && dbAdmin && userId) {
+    try {
+      const userRef = dbAdmin.collection("users").doc(userId);
+      const snap = await userRef.get();
+      const existingData = snap.exists ? (snap.data() as User) : undefined;
+      const existingTokens = Array.isArray(existingData?.fcmTokens) ? existingData.fcmTokens : [];
+      const mergedTokens = Array.from(new Set([cleanToken, ...existingTokens])).slice(0, 10);
+      await userRef.set(
+        {
+          fcmToken: cleanToken,
+          fcmTokens: mergedTokens,
+          fcmUpdatedAt: now,
+        },
+        { merge: true }
+      );
+    } catch (e: any) {
+      console.warn("Firebase FCM token persist fallback:", e.message);
+    }
+  }
+
+  const db = getDB();
+  const idx = db.users.findIndex((u) => u.id === userId);
+  if (idx !== -1) {
+    const existingTokens = Array.isArray(db.users[idx].fcmTokens) ? db.users[idx].fcmTokens! : [];
+    db.users[idx].fcmToken = cleanToken;
+    db.users[idx].fcmTokens = Array.from(new Set([cleanToken, ...existingTokens])).slice(0, 10);
+    db.users[idx].fcmUpdatedAt = now;
+    saveDB(db);
+  }
+}
+
+async function sendFcmNotificationToUsers(params: {
+  title: string;
+  body: string;
+  data?: Record<string, string>;
+  targetClientId?: string;
+  directToken?: string;
+}): Promise<{ attempted: boolean; tokenCount: number; successCount: number; failureCount: number; reason?: string }> {
+  const { title, body, data, targetClientId, directToken } = params;
+  const tokensSet = new Set<string>();
+
+  if (directToken && directToken.trim()) {
+    tokensSet.add(directToken.trim());
+  } else {
+    const users = await fetchAllUsersFromDB();
+    for (const u of users) {
+      if (targetClientId && u.id !== targetClientId) continue;
+      if (u.fcmToken && u.fcmToken.trim()) tokensSet.add(u.fcmToken.trim());
+      if (Array.isArray(u.fcmTokens)) {
+        for (const t of u.fcmTokens) {
+          if (t && t.trim()) tokensSet.add(t.trim());
+        }
+      }
+    }
+  }
+
+  const tokens = Array.from(tokensSet);
+  if (tokens.length === 0) {
+    return { attempted: false, tokenCount: 0, successCount: 0, failureCount: 0, reason: "no_registered_tokens" };
+  }
+  if (getApps().length === 0 || !isFirebaseEnabled) {
+    return { attempted: false, tokenCount: tokens.length, successCount: 0, failureCount: 0, reason: "firebase_admin_unauthenticated" };
+  }
+
+  try {
+    const messagingAdmin = getAdminMessaging();
+    const safeData: Record<string, string> = {};
+    if (data) {
+      for (const [k, v] of Object.entries(data)) {
+        if (v !== undefined && v !== null) safeData[k] = String(v);
+      }
+    }
+
+    const targetLink = safeData.url || "/";
+    const batchRes = (await Promise.race([
+      messagingAdmin.sendEachForMulticast({
+        tokens,
+        notification: { title, body },
+        data: {
+          title,
+          body,
+          url: targetLink,
+          ...safeData,
+        },
+        android: {
+          ttl: 3600 * 1000,
+          collapseKey: "mandoubak_updates",
+          notification: {
+            channelId: "mandoubak_med_default",
+          },
+        },
+        webpush: {
+          headers: {
+            Urgency: "high",
+            TTL: "86400",
+          },
+          notification: {
+            title,
+            body,
+            icon: "/icons/pwa-192x192.png",
+            badge: "/icons/pwa-192x192.png",
+            dir: "rtl",
+            lang: "ar",
+            tag: safeData.notification_id || "mandoubak-med-notification",
+            renotify: true,
+          },
+          fcmOptions: {
+            link: targetLink,
+          },
+        },
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("FCM send timeout")), 4000)),
+    ])) as any;
+
+    // Prune stale/unregistered tokens returned by FCM
+    if (Array.isArray(batchRes?.responses)) {
+      const deadTokens = new Set<string>();
+      batchRes.responses.forEach((resp: any, idx: number) => {
+        const errCode = resp?.error?.code || "";
+        if (
+          !resp?.success &&
+          (errCode === "messaging/registration-token-not-registered" ||
+            errCode === "messaging/invalid-registration-token")
+        ) {
+          if (tokens[idx]) deadTokens.add(tokens[idx]);
+        }
+      });
+
+      if (deadTokens.size > 0) {
+        try {
+          const localDb = getDB();
+          let changed = false;
+          for (const u of localDb.users || []) {
+            const hadPrimary = u.fcmToken && deadTokens.has(u.fcmToken);
+            const filteredList = Array.isArray(u.fcmTokens)
+              ? u.fcmTokens.filter((t) => !deadTokens.has(t))
+              : undefined;
+            const listChanged = Array.isArray(u.fcmTokens) && filteredList && filteredList.length !== u.fcmTokens.length;
+            if (hadPrimary || listChanged) {
+              changed = true;
+              u.fcmTokens = filteredList || [];
+              u.fcmToken = u.fcmTokens[0] || "";
+              if (isFirebaseEnabled && dbAdmin && u.id) {
+                dbAdmin.collection("users").doc(u.id).set(
+                  { fcmToken: u.fcmToken, fcmTokens: u.fcmTokens },
+                  { merge: true }
+                ).catch(() => {});
+              }
+            }
+          }
+          if (changed) saveDB(localDb);
+        } catch {
+          // Ignore non-critical stale token cleanup errors
+        }
+      }
+    }
+
+    return {
+      attempted: true,
+      tokenCount: tokens.length,
+      successCount: batchRes?.successCount || 0,
+      failureCount: batchRes?.failureCount || 0,
+    };
+  } catch (err: any) {
+    console.warn("FCM push dispatch notice:", err?.message || err);
+    return {
+      attempted: true,
+      tokenCount: tokens.length,
+      successCount: 0,
+      failureCount: tokens.length,
+      reason: err?.message || "fcm_send_failed",
+    };
+  }
+}
+
 // --- NEW VISITS & NOTIFICATIONS ENDPOINTS ---
 
-app.get("/api/visits", async (req, res) => {
+app.get("/api/visits", requireAuth, async (req, res) => {
   const { clientId } = req.query;
-  const list = await fetchVisitsFromDB(clientId as string);
+  const scopedClientId = (req as any).isPrivileged ? (clientId as string) : (req as any).authUid;
+  const list = await fetchVisitsFromDB(scopedClientId);
   res.json(list);
 });
 
-app.post("/api/visits", async (req, res) => {
-  const { clientId, clientName, entityName, visitDate, notes, summary, tasks } = req.body;
+app.post("/api/visits", requirePrivileged, async (req, res) => {
+  const { clientId, clientName, entityName, visitDate, notes, summary, tasks } = req.body || {};
 
   if (!clientId || !notes || !visitDate) {
     return res.status(400).json({ error: "معلومات الزيارة غير مكتملة" });
@@ -2390,9 +3641,9 @@ app.post("/api/visits", async (req, res) => {
   res.json({ success: true, visit: newVisit });
 });
 
-app.patch("/api/visits/:id", async (req, res) => {
+app.patch("/api/visits/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
-  const { tasks, summary, notes } = req.body;
+  const { tasks, summary, notes } = req.body || {};
 
   const visits = await fetchVisitsFromDB();
   const visit = visits.find((v) => v.id === id);
@@ -2409,21 +3660,76 @@ app.patch("/api/visits/:id", async (req, res) => {
   res.json({ success: true, visit });
 });
 
-app.get("/api/notifications", async (req, res) => {
-  const { clientId } = req.query;
-  const list = await fetchNotificationsFromDB(clientId as string);
-  res.json(list);
+app.get("/api/notifications", requireAuth, async (req, res) => {
+  try {
+    const clientId = (req as any).isPrivileged
+      ? (req.query.clientId as string | undefined)
+      : ((req as any).authUid as string);
+    let list = await fetchNotificationsFromDB(clientId);
+    if (clientId) {
+      const users = await fetchAllUsersFromDB();
+      const targetUser = users.find((u) => u.id === clientId);
+      if (targetUser?.permissions?.canReceiveTargetedNotifications === false) {
+        list = list.filter((n) => n.type === "broadcast");
+      }
+    }
+    res.json(list);
+  } catch (err: any) {
+    console.warn("/api/notifications error, falling back to local store:", err?.message || err);
+    const list = getDB().notifications || [];
+    const clientId = (req as any).isPrivileged
+      ? (req.query.clientId as string | undefined)
+      : ((req as any).authUid as string);
+    const targetUser = clientId ? (getDB().users || []).find((u) => u.id === clientId) : undefined;
+    const allowTargeted = targetUser?.permissions?.canReceiveTargetedNotifications !== false;
+    const filtered = (clientId
+      ? list.filter((n) => n.type === "broadcast" || (allowTargeted && n.targetClientId === clientId))
+      : list
+    ).filter((n) => !n.isArchived);
+    res.json(filtered);
+  }
 });
 
-app.post("/api/notifications", async (req, res) => {
-  const { title, message, type, targetClientId, targetClientName } = req.body;
+app.post("/api/fcm/register", requireAuth, async (req, res) => {
+  const { userId, token } = req.body || {};
+  if (!token || typeof token !== "string") {
+    return res.status(400).json({ error: "رمز التسجيل (FCM Token) مطلوب" });
+  }
+  const effectiveUserId = (req as any).isPrivileged && typeof userId === "string" && userId.trim()
+    ? userId.trim()
+    : (req as any).authUid;
+  if (!effectiveUserId || typeof effectiveUserId !== "string") {
+    return res.status(400).json({ error: "معرّف المستخدم مطلوب" });
+  }
+  await registerUserFcmToken(effectiveUserId, token);
+  res.json({ success: true, userId: effectiveUserId, tokenRegistered: true });
+});
+
+app.post("/api/fcm/send", requirePrivileged, async (req, res) => {
+  const { title, body, token, targetClientId, data } = req.body || {};
+  if (!title || !body) {
+    return res.status(400).json({ error: "عنوان ونص الإشعار مطلوبان" });
+  }
+  const fcmDelivery = await sendFcmNotificationToUsers({
+    title: String(title).trim(),
+    body: String(body).trim(),
+    targetClientId,
+    directToken: token,
+    data,
+  });
+  res.json({ success: true, fcmDelivery });
+});
+
+app.post("/api/notifications", requirePrivileged, async (req, res) => {
+  const { title, message, type, targetClientId, targetClientName } = req.body || {};
 
   if (!title || !message) {
     return res.status(400).json({ error: "عنوان الإشعار ونص الإشعار مطلوبان" });
   }
 
+  const notifId = "n_" + Math.random().toString(36).substr(2, 9);
   const newNotif: Notification = {
-    id: "n_" + Math.random().toString(36).substr(2, 9),
+    id: notifId,
     title: title.trim(),
     message: message.trim(),
     type: type === "target" ? "target" : "broadcast",
@@ -2432,11 +3738,84 @@ app.post("/api/notifications", async (req, res) => {
     createdAt: new Date().toISOString()
   };
 
+  let skipTargetedFcm = false;
+  if (newNotif.type === "target" && newNotif.targetClientId) {
+    try {
+      const users = await fetchAllUsersFromDB();
+      const targetUser = users.find((u) => u.id === newNotif.targetClientId);
+      if (targetUser?.permissions?.canReceiveTargetedNotifications === false) {
+        skipTargetedFcm = true;
+      }
+    } catch {
+      // Fallback to local store check if Firestore query fails
+      const targetUser = (getDB().users || []).find((u) => u.id === newNotif.targetClientId);
+      if (targetUser?.permissions?.canReceiveTargetedNotifications === false) {
+        skipTargetedFcm = true;
+      }
+    }
+  }
+
+  const fcmDelivery = skipTargetedFcm
+    ? {
+        attempted: false,
+        tokenCount: 0,
+        successCount: 0,
+        failureCount: 0,
+        reason: "targeted_notifications_disabled_by_admin",
+      }
+    : await sendFcmNotificationToUsers({
+        title: newNotif.title,
+        body: newNotif.message,
+        targetClientId: newNotif.type === "target" ? newNotif.targetClientId : undefined,
+        data: {
+          notification_id: newNotif.id,
+          type: newNotif.type,
+        },
+      });
+
+  if (fcmDelivery.attempted && fcmDelivery.successCount > 0) {
+    newNotif.fcmDispatchedBy = "server";
+  }
+
   await saveNotificationToDB(newNotif);
-  res.json({ success: true, notification: newNotif });
+  res.json({ success: true, notification: newNotif, fcmDelivery });
 });
 
-app.delete("/api/notifications/:id", async (req, res) => {
+app.patch("/api/notifications/:id/archive", requirePrivileged, async (req, res) => {
+  const { id } = req.params;
+  const isArchived = req.body?.isArchived !== false;
+  const now = new Date().toISOString();
+
+  if (isFirebaseEnabled && dbAdmin) {
+    try {
+      const ref = dbAdmin.collection("notifications").doc(id);
+      const doc = await ref.get();
+      if (doc.exists) {
+        await ref.update({ isArchived, archivedAt: isArchived ? now : null });
+      }
+    } catch (e: any) {
+      console.warn("Firebase archive notification fallback:", e.message);
+    }
+  }
+
+  const db = getDB();
+  if (!db.notifications) db.notifications = [];
+  const idx = db.notifications.findIndex((n) => n.id === id);
+  if (idx !== -1) {
+    (db.notifications[idx] as Notification).isArchived = isArchived;
+    if (isArchived) {
+      (db.notifications[idx] as Notification).archivedAt = now;
+    } else {
+      delete (db.notifications[idx] as Notification).archivedAt;
+    }
+    saveDB(db);
+    return res.json({ success: true, notification: db.notifications[idx] });
+  }
+
+  res.json({ success: true });
+});
+
+app.delete("/api/notifications/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   if (isFirebaseEnabled && dbAdmin) {
     try {
@@ -2458,7 +3837,7 @@ app.delete("/api/notifications/:id", async (req, res) => {
   res.status(404).json({ error: "الإشعار غير موجود" });
 });
 
-app.delete("/api/notifications", async (req, res) => {
+app.delete("/api/notifications", requirePrivileged, async (req, res) => {
   if (isFirebaseEnabled && dbAdmin) {
     try {
       const snap = await dbAdmin.collection("notifications").get();
@@ -2607,13 +3986,14 @@ async function deleteAgreementFromDB(id: string, deletedBy = "د. بلال ال�
   return false;
 }
 
-app.get("/api/agreements", async (req, res) => {
+app.get("/api/agreements", requireAuth, async (req, res) => {
   const { clientId } = req.query;
-  const list = await fetchAgreementsFromDB(clientId as string);
+  const scopedClientId = (req as any).isPrivileged ? (clientId as string) : (req as any).authUid;
+  const list = await fetchAgreementsFromDB(scopedClientId);
   res.json(list);
 });
 
-app.post("/api/agreements", async (req, res) => {
+app.post("/api/agreements", requirePrivileged, async (req, res) => {
   const {
     clientId,
     clientName,
@@ -2662,7 +4042,7 @@ app.post("/api/agreements", async (req, res) => {
   res.json({ success: true, agreement: newAgreement });
 });
 
-app.put("/api/agreements/:id", async (req, res) => {
+app.put("/api/agreements/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const {
     clientId,
@@ -2720,7 +4100,7 @@ app.put("/api/agreements/:id", async (req, res) => {
   res.json({ success: true, agreement: updated });
 });
 
-app.delete("/api/agreements/:id", async (req, res) => {
+app.delete("/api/agreements/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const success = await deleteAgreementFromDB(id);
   if (!success) {
@@ -2822,13 +4202,14 @@ async function deleteComplaintFromDB(id: string, deletedBy = "د. بلال ال�
   return false;
 }
 
-app.get("/api/complaints", async (req, res) => {
+app.get("/api/complaints", requireAuth, async (req, res) => {
   const { clientId } = req.query;
-  const list = await fetchComplaintsFromDB(clientId as string);
+  const scopedClientId = (req as any).isPrivileged ? (clientId as string) : (req as any).authUid;
+  const list = await fetchComplaintsFromDB(scopedClientId);
   res.json(list);
 });
 
-app.post("/api/complaints", async (req, res) => {
+app.post("/api/complaints", requireAuth, async (req, res) => {
   const {
     clientId,
     clientName,
@@ -2869,10 +4250,21 @@ app.post("/api/complaints", async (req, res) => {
   };
 
   await saveComplaintToDB(newComplaint);
+
+  await notifyTelegramSafely(
+    [
+      `📩 ${newComplaint.typeLabel} جديد (${newComplaint.priority})`,
+      `🏥 الجهة: ${newComplaint.entityName}`,
+      `👤 المرسل: ${newComplaint.clientName}`,
+      `📌 العنوان: ${newComplaint.subject}`,
+      `📝 التفاصيل: ${newComplaint.content.slice(0, 300)}${newComplaint.content.length > 300 ? "..." : ""}`
+    ].join("\n")
+  );
+
   res.json({ success: true, complaint: newComplaint });
 });
 
-app.put("/api/complaints/:id", async (req, res) => {
+app.put("/api/complaints/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const {
     status,
@@ -2907,7 +4299,7 @@ app.put("/api/complaints/:id", async (req, res) => {
   res.json({ success: true, complaint: updated });
 });
 
-app.delete("/api/complaints/:id", async (req, res) => {
+app.delete("/api/complaints/:id", requirePrivileged, async (req, res) => {
   const { id } = req.params;
   const success = await deleteComplaintFromDB(id);
   if (!success) {
@@ -2916,7 +4308,7 @@ app.delete("/api/complaints/:id", async (req, res) => {
   res.json({ success: true });
 });
 
-app.delete("/api/complaints", async (req, res) => {
+app.delete("/api/complaints", requirePrivileged, async (req, res) => {
   if (isFirebaseEnabled && dbAdmin) {
     try {
       const snap = await dbAdmin.collection("complaints").get();
@@ -2972,18 +4364,18 @@ async function robustGenerateContent(
   config: any = {},
   allowSearchFallback = true
 ): Promise<{ response: any; modelUsed: string; fallbackSearchUsed?: boolean }> {
-  const fallbackModels = ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"];
-  const candidateModels = Array.from(new Set([preferredModel || "gemini-3.8-flash", ...fallbackModels]));
+  const fallbackModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+  const candidateModels = Array.from(new Set([preferredModel || "gemini-4-hydrogen", ...fallbackModels]));
 
   // If search or maps tools requested, attempt first with tools
   if (config.tools && config.tools.length > 0) {
     try {
       const res = await ai.models.generateContent({
-        model: preferredModel || "gemini-3.8-flash",
+        model: preferredModel || "gemini-4-hydrogen",
         contents,
         config
       });
-      return { response: res, modelUsed: preferredModel || "gemini-3.8-flash" };
+      return { response: res, modelUsed: preferredModel || "gemini-4-hydrogen" };
     } catch (err: any) {
       console.warn("Grounding tool (Search/Maps) failed or quota exhausted, falling back to standard text generation:", err?.status || err?.message);
       if (allowSearchFallback) {
@@ -2999,16 +4391,26 @@ async function robustGenerateContent(
 
   let lastError: any = null;
   for (const model of candidateModels) {
-    try {
-      const res = await ai.models.generateContent({
-        model,
-        contents,
-        config
-      });
-      return { response: res, modelUsed: model, fallbackSearchUsed: true };
-    } catch (err: any) {
-      console.warn(`Model ${model} failed, trying fallback:`, err?.status || err?.message);
-      lastError = err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents,
+          config
+        });
+        return { response: res, modelUsed: model, fallbackSearchUsed: true };
+      } catch (err: any) {
+        const status = Number(err?.status || 0);
+        const msg = String(err?.message || "");
+        const isTransient = status === 503 || status === 429 || msg.includes("503") || msg.includes("UNAVAILABLE");
+        console.warn(`Model ${model} failed (attempt ${attempt + 1}), trying fallback:`, err?.status || err?.message);
+        lastError = err;
+        if (isTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 650));
+          continue;
+        }
+        break;
+      }
     }
   }
 
@@ -3036,8 +4438,25 @@ async function callOpenRouterChat({
     throw new Error("مفتاح OPENROUTER_API_KEY غير مهيأ في بيئة الخادم. يرجى إضافته في إعدادات المنصة (Secrets).");
   }
 
-  const appUrl = process.env.APP_URL || "https://mandoubak-med.app";
-  const workspaceId = process.env.OPENROUTER_WORKSPACE_ID || "21aaba5e-2929-5ce8-a166-d464aaf42366";
+  const toAsciiHeader = (val: string, fallback = ""): string => {
+    const cleaned = String(val || "")
+      .trim()
+      .replace(/^["']+|["']+$/g, "")
+      .replace(/[^\x20-\x7E]/g, "")
+      .trim();
+    return cleaned || fallback;
+  };
+
+  const cleanApiKey = toAsciiHeader(apiKey);
+  if (!cleanApiKey || cleanApiKey.length < 12) {
+    throw new Error("مفتاح OPENROUTER_API_KEY غير مضبوط أو يحتوي على أحرف غير صالحة في إعدادات الأسرار.");
+  }
+
+  const appUrl = toAsciiHeader(process.env.APP_URL || "https://mandoubak-med.app", "https://mandoubak-med.app");
+  const workspaceId = toAsciiHeader(
+    process.env.OPENROUTER_WORKSPACE_ID || "21aaba5e-2929-5ce8-a166-d464aaf42366",
+    "21aaba5e-2929-5ce8-a166-d464aaf42366"
+  );
 
   const formattedMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
   if (systemInstruction && systemInstruction.trim()) {
@@ -3088,19 +4507,23 @@ async function callOpenRouterChat({
       const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
-          "Authorization": `Bearer ${apiKey.trim()}`,
+          "Authorization": `Bearer ${cleanApiKey}`,
           "HTTP-Referer": appUrl,
-          "X-OpenRouter-Title": "مندوبك الطبي | Mandoubak Med",
-          "X-Title": "مندوبك الطبي | Mandoubak Med",
+          "X-OpenRouter-Title": "Mandoubak Med",
+          "X-Title": "Mandoubak Med",
           "Content-Type": "application/json",
           "X-Workspace-Id": workspaceId
         },
-        body: JSON.stringify(bodyPayload)
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(20000)
       });
 
       if (!res.ok) {
         const errText = await res.text();
         console.warn(`OpenRouter model ${candidate} failed (${res.status}):`, errText);
+        if (res.status === 401 || res.status === 403) {
+          throw new Error("مفتاح OpenRouter غير صالح أو غير مصرح به (401). يرجى تحديث OPENROUTER_API_KEY في إعدادات الأسرار.");
+        }
         lastError = new Error(`OpenRouter Error (${res.status}): ${errText}`);
         continue;
       }
@@ -3124,8 +4547,8 @@ async function callOpenRouterChat({
 
 // --- GEMINI AI VISITS ANALYZER API ---
 
-app.post("/api/visits/analyze", async (req, res) => {
-  const { notes } = req.body;
+app.post("/api/visits/analyze", requireAuth, async (req, res) => {
+  const { notes } = req.body || {};
   if (!notes || notes.trim() === "") {
     return res.status(400).json({ error: "ملاحظات الزيارة مطلوبة للتحليل" });
   }
@@ -3162,7 +4585,7 @@ app.post("/api/visits/analyze", async (req, res) => {
 
     const { response } = await robustGenerateContent(
       ai,
-      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
       prompt,
       {
         responseMimeType: "application/json",
@@ -3207,8 +4630,8 @@ app.post("/api/visits/analyze", async (req, res) => {
 
 // --- GEMINI AI DRUGS SCIENTIFIC SEARCH API ---
 
-app.post("/api/drugs/scientific-search", async (req, res) => {
-  const { drugQuery } = req.body;
+app.post("/api/drugs/scientific-search", requireAuth, async (req, res) => {
+  const { drugQuery } = req.body || {};
   if (!drugQuery || drugQuery.trim() === "") {
     return res.status(400).json({ error: "اسم الدواء أو المادة الفعالة مطلوبة للبحث" });
   }
@@ -3267,7 +4690,7 @@ app.post("/api/drugs/scientific-search", async (req, res) => {
 
     const { response } = await robustGenerateContent(
       ai,
-      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
       prompt,
       {
         responseMimeType: "application/json",
@@ -3342,8 +4765,8 @@ app.post("/api/drugs/scientific-search", async (req, res) => {
 });
 
 // --- ACCREDITED ENGLISH MEDICAL BOARD EXAM GENERATION API ---
-app.post("/api/ai/generate-medical-exam", async (req, res) => {
-  const { specialty, topic, count = 5, difficulty = "medium" } = req.body;
+app.post("/api/ai/generate-medical-exam", requireAuth, async (req, res) => {
+  const { specialty, topic, count = 5, difficulty = "medium" } = req.body || {};
 
   try {
     const ai = new GoogleGenAI({
@@ -3408,7 +4831,7 @@ CRITICAL REQUIREMENTS:
 
     const { response } = await robustGenerateContent(
       ai,
-      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
       [{ role: "user", parts: [{ text: promptText }] }],
       {
         responseMimeType: "application/json",
@@ -3520,7 +4943,7 @@ app.get("/api/ai/providers", (req, res) => {
   res.json({
     gemini: {
       configured: Boolean(geminiKey && geminiKey.trim()),
-      defaultModel: "gemini-3.8-flash"
+      defaultModel: "gemini-4-hydrogen"
     },
     openrouter: {
       configured: Boolean(openRouterKey && openRouterKey.trim()),
@@ -3538,8 +4961,8 @@ app.get("/api/ai/providers", (req, res) => {
   });
 });
 
-app.post("/api/ai/openrouter/chat", async (req, res) => {
-  const { messages, model, systemInstruction, temperature } = req.body;
+app.post("/api/ai/openrouter/chat", requireAuth, async (req, res) => {
+  const { messages, model, systemInstruction, temperature } = req.body || {};
   if (!messages || !Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: "الرسائل مطلوبة لبدء المحادثة" });
   }
@@ -3566,8 +4989,26 @@ app.post("/api/ai/openrouter/chat", async (req, res) => {
   }
 });
 
-app.post("/api/chat", async (req, res) => {
-  const { messages, mode = "standard", provider = "auto", openRouterModel, systemInstruction } = req.body;
+function formatGeminiChatError(err: any): string {
+  const msg = String(err?.message || err || "");
+  const status = err?.status || (msg.includes("503") ? 503 : msg.includes("429") ? 429 : msg.includes("403") ? 403 : msg.includes("404") ? 404 : 500);
+  if (status === 403 || msg.includes("PERMISSION_DENIED") || msg.includes("API_KEY_INVALID")) {
+    return "تعذر المصادقة مع مفتاح Gemini API (خطأ 403/400). يرجى التحقق من مفتاح API في إعدادات المشروع (Settings > Secrets).";
+  }
+  if (status === 503 || msg.includes("UNAVAILABLE") || msg.includes("high demand")) {
+    return "خوادم الذكاء الاصطناعي تشهد ضغطاً مؤقتاً (503). يرجى إعادة المحاولة بعد ثوانٍ قليلة أو التبديل إلى OpenRouter.";
+  }
+  if (status === 429 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("Quota exceeded")) {
+    return "تم تجاوز حد الاستخدام المجاني المؤقت لنموذج الذكاء الاصطناعي. يرجى المحاولة بعد لحظات أو التبديل إلى الوضع العام/السريع أو OpenRouter.";
+  }
+  if (status === 404 || msg.includes("NOT_FOUND")) {
+    return "النموذج المطلوب غير متوفر حالياً. يرجى المحاولة بالوضع العام أو السريع.";
+  }
+  return msg || "حدث عطل مؤقت أثناء الاتصال بخدمة الذكاء الاصطناعي.";
+}
+
+app.post("/api/chat", requireAuth, async (req, res) => {
+  const { messages, mode = "standard", provider = "auto", openRouterModel, systemInstruction, location } = req.body || {};
   if (!messages || !Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: "الرسائل مطلوبة لبدء المحادثة" });
   }
@@ -3577,177 +5018,488 @@ app.post("/api/chat", async (req, res) => {
 تواصل بلغة عربية فصحى، واضحة، علمية ومتقنة.
 قدم إجابات منظمة، موثوقة، ومباشرة تخدم المندوبين، الأطباء، والصيادلة.`;
 
-  // 1. Explicit OpenRouter Request
-  if (provider === "openrouter") {
+  const effectiveSystemInstruction = systemInstruction || defaultSysInstruction;
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim() || "";
+
+  const writeSseHeaders = () => {
+    if (!res.headersSent) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+      if (typeof (res as any).flushHeaders === "function") {
+        (res as any).flushHeaders();
+      }
+    }
+  };
+
+  // 1. Explicit OpenRouter Request OR Gemini key missing while OpenRouter configured
+  if (provider === "openrouter" || (!geminiKey && openRouterKey && provider !== "gemini")) {
     try {
       const { reply, modelUsed } = await callOpenRouterChat({
         messages,
         model: openRouterModel || "deepseek/deepseek-chat",
-        systemInstruction: systemInstruction || defaultSysInstruction
+        systemInstruction: effectiveSystemInstruction
       });
 
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
+      writeSseHeaders();
       res.write(`data: ${JSON.stringify({ text: reply, provider: "openrouter", modelUsed })}\n\n`);
-      res.write('data: [DONE]\n\n');
+      res.write("data: [DONE]\n\n");
       return res.end();
     } catch (err: any) {
-      if (process.env.GEMINI_API_KEY) {
-        console.warn("OpenRouter direct attempt failed, trying Gemini fallback:", err.message);
+      if (provider === "openrouter" && geminiKey) {
+        console.warn("OpenRouter direct attempt failed, falling back to Gemini:", err.message);
       } else {
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-        res.write(`data: ${JSON.stringify({ error: "حدث خطأ أثناء الاتصال بـ OpenRouter: " + (err.message || "عطل في الخدمة") })}\n\n`);
+        writeSseHeaders();
+        res.write(`data: ${JSON.stringify({ error: "فشل الاتصال بنماذج OpenRouter: " + (err.message || "عطل في الخدمة") })}\n\n`);
+        res.write("data: [DONE]\n\n");
         return res.end();
       }
     }
   }
 
-  // 2. If Gemini is not set, but OpenRouter is configured, route to OpenRouter automatically
-  if (!process.env.GEMINI_API_KEY && process.env.OPENROUTER_API_KEY) {
+  if (!geminiKey) {
+    writeSseHeaders();
+    res.write(`data: ${JSON.stringify({ error: "مفتاح GEMINI_API_KEY غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets." })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    return res.end();
+  }
+
+  // 2. Sanitize & merge consecutive same-role messages so Gemini always receives valid alternating turns
+  const validMessages = messages.filter((m: any) => m && typeof m.text === "string" && m.text.trim().length > 0);
+  let startIndex = 0;
+  while (startIndex < validMessages.length && validMessages[startIndex].role !== "user") {
+    startIndex++;
+  }
+  const messagesToSend = startIndex < validMessages.length ? validMessages.slice(startIndex) : validMessages;
+
+  const formattedContents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
+  for (const m of messagesToSend) {
+    const role: "user" | "model" = m.role === "user" ? "user" : "model";
+    const text = m.text.trim();
+    if (!text) continue;
+    const prev = formattedContents[formattedContents.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text += `\n\n${text}`;
+    } else {
+      formattedContents.push({ role, parts: [{ text }] });
+    }
+  }
+
+  if (formattedContents.length === 0) {
+    formattedContents.push({
+      role: "user",
+      parts: [{ text: messages[messages.length - 1]?.text || "مرحباً" }]
+    });
+  } else if (formattedContents[formattedContents.length - 1].role !== "user") {
+    formattedContents.push({ role: "user", parts: [{ text: "أكمل الإجابة" }] });
+  }
+
+  // 3. Build ordered Gemini model + tool fallback plans
+  type ChatPlan = { model: string; tools?: any[]; toolConfig?: any };
+  const plans: ChatPlan[] = [];
+
+  if (mode === "complex" || mode === "thinking") {
+    plans.push(
+      { model: "gemini-4-argon" },
+      { model: "gemini-4-hydrogen" },
+      { model: "gemini-3.1-flash-lite" }
+    );
+  } else if (mode === "fast") {
+    plans.push(
+      { model: "gemini-3.1-flash-lite" },
+      { model: "gemini-4-hydrogen" },
+      { model: "gemini-4-argon" }
+    );
+  } else if (mode === "search") {
+    plans.push(
+      { model: "gemini-4-hydrogen", tools: [{ googleSearch: {} }] },
+      { model: "gemini-3.1-flash-lite", tools: [{ googleSearch: {} }] },
+      { model: "gemini-4-hydrogen" },
+      { model: "gemini-3.1-flash-lite" }
+    );
+  } else if (mode === "maps") {
+    const toolConfig =
+      location && location.latitude && location.longitude
+        ? {
+            retrievalConfig: {
+              latLng: {
+                latitude: Number(location.latitude),
+                longitude: Number(location.longitude)
+              }
+            }
+          }
+        : undefined;
+    plans.push(
+      { model: "gemini-4-hydrogen", tools: [{ googleMaps: {} }], toolConfig },
+      { model: "gemini-3.1-flash-lite", tools: [{ googleMaps: {} }], toolConfig },
+      { model: "gemini-4-hydrogen" },
+      { model: "gemini-3.1-flash-lite" }
+    );
+  } else {
+    plans.push(
+      { model: "gemini-4-hydrogen" },
+      { model: "gemini-3.1-flash-lite" },
+      { model: "gemini-4-argon" }
+    );
+  }
+
+  writeSseHeaders();
+
+  const aiClient = new GoogleGenAI({
+    apiKey: geminiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+
+  let lastError: any = null;
+  let hasSentChunk = false;
+
+  for (const plan of plans) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const config: any = {
+          systemInstruction: effectiveSystemInstruction
+        };
+        if (plan.tools) config.tools = plan.tools;
+        if (plan.toolConfig) config.toolConfig = plan.toolConfig;
+
+        const stream = await aiClient.models.generateContentStream({
+          model: plan.model,
+          contents: formattedContents,
+          config
+        });
+
+        for await (const chunk of stream) {
+          if (!hasSentChunk) {
+            hasSentChunk = true;
+            res.write(`data: ${JSON.stringify({ provider: "gemini", modelUsed: plan.model })}\n\n`);
+          }
+          if (chunk.text) {
+            res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
+          }
+          const groundingMeta = (chunk.candidates?.[0] as any)?.groundingMetadata;
+          if (groundingMeta?.groundingChunks && Array.isArray(groundingMeta.groundingChunks)) {
+            res.write(`data: ${JSON.stringify({ groundingSources: groundingMeta.groundingChunks })}\n\n`);
+          }
+        }
+
+        if (hasSentChunk) {
+          res.write("data: [DONE]\n\n");
+          return res.end();
+        }
+        break;
+      } catch (err: any) {
+        const errStatus = Number(err?.status || 0);
+        const errMsg = String(err?.message || "");
+        const isTransient = errStatus === 503 || errStatus === 429 || errMsg.includes("503") || errMsg.includes("UNAVAILABLE");
+        console.warn(`Gemini chat plan (${plan.model}${plan.tools ? "+tools" : ""}) failed (attempt ${attempt + 1}):`, err?.status || err?.message);
+        lastError = err;
+        if (hasSentChunk) {
+          break;
+        }
+        if (isTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        break;
+      }
+    }
+    if (hasSentChunk) {
+      break;
+    }
+  }
+
+  // 4. Non-streaming Gemini emergency fallback before OpenRouter
+  if (!hasSentChunk) {
+    try {
+      const { response: fallbackResp, modelUsed } = await robustGenerateContent(
+        aiClient,
+        plans[0]?.model || "gemini-4-hydrogen",
+        formattedContents,
+        { systemInstruction: effectiveSystemInstruction },
+        true
+      );
+      if (fallbackResp?.text) {
+        hasSentChunk = true;
+        res.write(`data: ${JSON.stringify({ provider: "gemini", modelUsed })}\n\n`);
+        res.write(`data: ${JSON.stringify({ text: fallbackResp.text })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        return res.end();
+      }
+    } catch (nonStreamErr: any) {
+      lastError = nonStreamErr;
+    }
+  }
+
+  // 5. Automatic OpenRouter fallback if Gemini failed before streaming & provider is auto
+  const cleanOrKey = openRouterKey.replace(/^["']+|["']+$/g, "").replace(/[^\x20-\x7E]/g, "").trim();
+  if (!hasSentChunk && provider !== "gemini" && cleanOrKey.length >= 12) {
     try {
       const { reply, modelUsed } = await callOpenRouterChat({
         messages,
         model: openRouterModel || "deepseek/deepseek-chat",
-        systemInstruction: systemInstruction || defaultSysInstruction
+        systemInstruction: effectiveSystemInstruction
       });
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
       res.write(`data: ${JSON.stringify({ text: reply, provider: "openrouter", modelUsed })}\n\n`);
-      res.write('data: [DONE]\n\n');
+      res.write("data: [DONE]\n\n");
       return res.end();
-    } catch (err: any) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.write(`data: ${JSON.stringify({ error: "فشل الاتصال بنماذج OpenRouter: " + (err.message || "عطل في الخدمة") })}\n\n`);
-      return res.end();
+    } catch (orErr: any) {
+      console.warn("OpenRouter fallback after Gemini failure also failed:", orErr?.message);
     }
   }
 
-  // 3. Main Gemini Flow
-  try {
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        }
-      }
-    });
+  if (!hasSentChunk) {
+    res.write(`data: ${JSON.stringify({ error: formatGeminiChatError(lastError) })}\n\n`);
+  }
+  res.write("data: [DONE]\n\n");
+  res.end();
+});
 
-    const config: any = {
-      systemInstruction: systemInstruction || defaultSysInstruction
-    };
+// --- GEMINI AUDIO TRANSCRIPTION API ---
+app.post("/api/ai/transcribe-audio", requireAuth, async (req, res) => {
+  const { audioBase64, mimeType = "audio/webm" } = req.body || {};
+  if (!audioBase64 || typeof audioBase64 !== "string") {
+    return res.status(400).json({ success: false, error: "بيانات الصوت مطلوبة للتفريغ" });
+  }
 
-    let preferredModel = "gemini-3.8-flash";
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!geminiKey) {
+    return res.status(500).json({ success: false, error: "مفتاح GEMINI_API_KEY غير مضبوط على الخادم" });
+  }
 
-    if (mode === "complex" || mode === "thinking") {
-      // Use gemini-4-argon for particularly complex tasks
-      preferredModel = "gemini-4-argon";
-    } else if (mode === "fast") {
-      // Use gemini-3.1-flash-lite for tasks that should happen fast
-      preferredModel = "gemini-3.1-flash-lite";
-    } else if (mode === "search") {
-      // Search Grounding using gemini-3.8-flash with googleSearch tool
-      preferredModel = "gemini-3.8-flash";
-      config.tools = [{ googleSearch: {} }];
-    } else if (mode === "maps") {
-      // Maps Grounding using gemini-3.8-flash with googleMaps tool
-      preferredModel = "gemini-3.8-flash";
-      config.tools = [{ googleMaps: {} }];
-      if (req.body.location && req.body.location.latitude && req.body.location.longitude) {
-        config.toolConfig = {
-          retrievalConfig: {
-            latLng: {
-              latitude: Number(req.body.location.latitude),
-              longitude: Number(req.body.location.longitude)
-            }
-          }
-        };
-      }
-    } else {
-      // Use gemini-3.8-flash for general tasks
-      preferredModel = "gemini-3.8-flash";
+  const aiClient = new GoogleGenAI({
+    apiKey: geminiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+  });
+
+  const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, "");
+  const audioPart = {
+    inlineData: {
+      mimeType: mimeType.split(";")[0] || "audio/webm",
+      data: cleanBase64
     }
+  };
+  const promptPart = {
+    text: "قم بتفريغ الكلام المسموع في هذا التسجيل الصوتي بدقة إلى نص مكتوب فقط دون أي مقدمات أو تعليقات."
+  };
 
-    // Sanitize conversation history:
-    const validMessages = messages.filter((m: any) => m && typeof m.text === "string" && m.text.trim().length > 0);
-
-    let startIndex = 0;
-    while (startIndex < validMessages.length && validMessages[startIndex].role !== "user") {
-      startIndex++;
-    }
-
-    const messagesToSend = startIndex < validMessages.length ? validMessages.slice(startIndex) : validMessages;
-
-    const formattedContents = messagesToSend.map((m: any) => ({
-      role: m.role === "user" ? "user" : "model",
-      parts: [{ text: m.text }]
-    }));
-
-    if (formattedContents.length === 0) {
-      formattedContents.push({
-        role: "user",
-        parts: [{ text: messages[messages.length - 1]?.text || "مرحباً" }]
+  for (const model of ["gemini-3.5-transcribe", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+    try {
+      const response = await aiClient.models.generateContent({
+        model,
+        contents: { parts: [audioPart, promptPart] }
       });
+      const text = response.text?.trim() || "";
+      if (text) {
+        return res.json({ success: true, text, modelUsed: model });
+      }
+    } catch (err: any) {
+      console.warn(`Audio transcription with ${model} failed:`, err?.status || err?.message);
     }
+  }
 
-    // streaming flow
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
+  return res.status(500).json({
+    success: false,
+    error: "تعذر تفريغ التسجيل الصوتي حالياً. يرجى المحاولة مرة أخرى."
+  });
+});
 
-    const stream = await ai.models.generateContentStream({
-      model: preferredModel,
-      contents: formattedContents,
-      config: config
+app.post("/api/ai/suggest-category", requireAuth, async (req, res) => {
+  const { name, productName, activeIngredient, description, availableCategories, allowNewCategories = true } = req.body || {};
+  const itemName = String(productName || name || "").trim();
+  const ingredient = String(activeIngredient || "").trim();
+  const desc = String(description || "").trim();
+
+  if (!itemName && !ingredient && !desc) {
+    return res.status(400).json({ error: "يرجى إدخال اسم الصنف أو المادة الفعالة أولاً." });
+  }
+
+  try {
+    const result = await classifySingleProductWithGemini({
+      name: itemName,
+      activeIngredient: ingredient,
+      description: desc,
+      availableCategories,
+      allowNewCategories: Boolean(allowNewCategories),
     });
-
-    for await (const chunk of stream) {
-      if (chunk.text) {
-        res.write(`data: ${JSON.stringify({ text: chunk.text })}\n\n`);
-      }
-      const groundingMeta = (chunk.candidates?.[0] as any)?.groundingMetadata;
-      if (groundingMeta?.groundingChunks && Array.isArray(groundingMeta.groundingChunks)) {
-        res.write(`data: ${JSON.stringify({ groundingSources: groundingMeta.groundingChunks })}\n\n`);
-      }
-    }
-    res.write('data: [DONE]\n\n');
-    res.end();
+    res.json({ success: true, ...result });
   } catch (err: any) {
-    console.error("Gemini Chat API Error:", err);
-    res.write(`data: ${JSON.stringify({ error: err.message || "عطل في الخدمة" })}\n\n`);
-    res.end();
+    console.error("AI suggest-category error:", err);
+    res.status(500).json({ error: err?.message || "فشل اقتراح التصنيف عبر Gemini AI" });
   }
 });
 
-app.post("/api/ai/suggest-category", async (req, res) => {
-  const { name, description } = req.body;
-  const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY!,
-    httpOptions: {
-      headers: { 'User-Agent': 'aistudio-build' }
-    }
-  });
+// Batch auto-classify catalog products into available system categories or suggest new categories using Gemini AI
+app.post("/api/ai/classify-catalog", requirePrivileged, async (req, res) => {
+  const { products, availableCategories, allowNewCategories = true } = req.body || {};
+
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(500).json({ error: "مفتاح Gemini API غير مهيأ على الخادم." });
+  }
+
+  if (!Array.isArray(products) || products.length === 0) {
+    return res.status(400).json({ error: "يرجى توفير قائمة الأصناف المراد تحليلها وتصنيفها." });
+  }
+
+  const allowNew = Boolean(allowNewCategories);
+  const categoriesList =
+    Array.isArray(availableCategories) && availableCategories.length > 0
+      ? Array.from(new Set(availableCategories.map((c) => String(c || "").trim()).filter(Boolean)))
+      : DEFAULT_CATALOG_CATEGORIES;
+
+  const sanitizedProducts = products
+    .filter((p) => p && typeof p.id === "string" && typeof p.name === "string" && p.name.trim())
+    .map((p) => ({
+      id: String(p.id).trim(),
+      name: String(p.name).trim(),
+      activeIngredient: p.activeIngredient ? String(p.activeIngredient).trim() : "",
+      description: p.description ? String(p.description).trim() : "",
+      currentCategory: p.currentCategory || p.category ? String(p.currentCategory || p.category).trim() : "عام",
+    }));
+
+  if (sanitizedProducts.length === 0) {
+    return res.status(400).json({ error: "لا توجد أصناف صالحة للتحليل." });
+  }
 
   try {
-    const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: `Suggest a single, short drug category for a medicine named "${name}" with description "${description}". Return only the category name in Arabic.`,
+    const BATCH_SIZE = 35;
+    const allResults: Array<{
+      id: string;
+      suggestedCategory: string;
+      isNewCategory: boolean;
+      detectedActiveIngredient: string;
+      confidence: string;
+      reason: string;
+    }> = [];
+    const suggestedNewSet = new Set<string>();
+    let lastModelUsed = "gemini-4-hydrogen";
+
+    for (let i = 0; i < sanitizedProducts.length; i += BATCH_SIZE) {
+      const chunk = sanitizedProducts.slice(i, i + BATCH_SIZE);
+      const itemsPrompt = chunk
+        .map(
+          (item, idx) =>
+            `${idx + 1}. id="${item.id}" | الاسم: "${item.name}" | المادة الفعالة: "${
+              item.activeIngredient || "غير مذكورة"
+            }" | الوصف: "${item.description || "لا يوجد"}" | التصنيف الحالي: "${item.currentCategory}"`
+        )
+        .join("\n");
+
+      const prompt = `قم بتحليل أسماء الأصناف والمواد الفعالة التالية في كتالوج الصيدليات والمستودعات الطبية، وصنّف كل صنف تلقائياً إلى أنسب فئة من قائمة الفئات المتاحة في النظام${
+        allowNew
+          ? "، أو اقترح اسماً عربياً واضحاً ومختصراً لتصنيف جديد إذا لم يناسب أي تصنيف متاح طبيعة الصنف بدقة"
+          : ""
+      }.
+
+قائمة الفئات المتاحة في النظام${allowNew ? " (يفضل الاختيار منها كلما أمكن)" : " (يجب اختيار الفئة من هذه القائمة حصراً وبنفس النص)"}:
+${categoriesList.map((c) => `- ${c}`).join("\n")}
+
+قائمة الأصناف المطلوب تصنيفها (${chunk.length} صنف):
+${itemsPrompt}`;
+
+      const { response, modelUsed } = await robustGenerateContent(
+        ai,
+        "gemini-4-hydrogen",
+        prompt,
+        {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: allowNew
+            ? "أنت خبير صيدلاني متخصص في تصنيف الأدوية والمستلزمات الطبية. حلّل اسم الدواء التجاري والمادة الفعالة والشكل الصيدلاني والتركيز؛ اختر لكل صنف أنسب فئة من القائمة المتاحة أولاً، وإذا لم توجد فئة متاحة دقيقة (مثل مستلزمات أسنان أو عناية بالبشرة أو أدوية أعصاب وغيرها)، اقترح تصنيفاً جديداً موجزاً بالعربية (من كلمتين إلى 4 كلمات) واضبط isNewCategory على true. أرجع مصفوفة JSON مطابقة للمخطط لكل معرف id."
+            : "أنت خبير صيدلاني متخصص في تصنيف الأدوية والمستلزمات الطبية. حلّل اسم الدواء التجاري والشكل الصيدلاني والتركيز والمادة الفعالة (إن وجدت) واختر لكل صنف أنسب فئة من القائمة المتاحة فقط. أرجع مصفوفة JSON مطابقة للمخطط تحتوي على كل معرف id تم إرساله.",
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: {
+                  type: Type.STRING,
+                  description: "معرف الصنف كما ورد في المدخلات تماماً.",
+                },
+                suggestedCategory: {
+                  type: Type.STRING,
+                  description: allowNew
+                    ? "اسم الفئة من القائمة المتاحة أو اسم تصنيف جديد مختصر بالعربية."
+                    : "اسم الفئة المقترحة بالنص المطابق من الفئات المتاحة.",
+                },
+                isNewCategory: {
+                  type: Type.BOOLEAN,
+                  description: "true إذا كانت الفئة المقترحة جديدة وغير موجودة في القائمة المتاحة، وfalse خلاف ذلك.",
+                },
+                detectedActiveIngredient: {
+                  type: Type.STRING,
+                  description: "المادة الفعالة العلمية المستنتجة من اسم الدواء إن أمكن معرفتها بدقة.",
+                },
+                confidence: {
+                  type: Type.STRING,
+                  description: "درجة الثقة في التصنيف: عالية أو متوسطة أو منخفضة.",
+                },
+                reason: {
+                  type: Type.STRING,
+                  description: "توضيح موجز باللغة العربية لسبب اختيار هذه الفئة (بحد أقصى 10 كلمات).",
+                },
+              },
+              required: ["id", "suggestedCategory", "confidence", "reason"],
+            },
+          },
+        },
+        false
+      );
+
+      lastModelUsed = modelUsed;
+      const parsedArray = JSON.parse((response.text ?? "[]").trim());
+      if (Array.isArray(parsedArray)) {
+        const resultById = new Map<string, any>();
+        for (const r of parsedArray) {
+          if (r && typeof r.id === "string") {
+            resultById.set(r.id.trim(), r);
+          }
+        }
+
+        for (const srcItem of chunk) {
+          const match = resultById.get(srcItem.id);
+          const resolved = resolveCatalogCategory(
+            match?.suggestedCategory || srcItem.currentCategory,
+            categoriesList,
+            allowNew
+          );
+          if (resolved.isNewCategory) {
+            suggestedNewSet.add(resolved.category);
+          }
+          allResults.push({
+            id: srcItem.id,
+            suggestedCategory: resolved.category,
+            isNewCategory: resolved.isNewCategory,
+            detectedActiveIngredient: String(match?.detectedActiveIngredient || "").trim(),
+            confidence: String(match?.confidence || "متوسطة").trim(),
+            reason: String(match?.reason || "تصنيف بناءً على الاسم الدوائي والمادة الفعالة").trim(),
+          });
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      model: lastModelUsed,
+      totalProcessed: allResults.length,
+      suggestedNewCategories: Array.from(suggestedNewSet),
+      classifications: allResults,
     });
-    res.json({ category: response.text?.trim() });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to suggest category" });
+  } catch (err: any) {
+    console.error("AI Catalog Batch Classification Error:", err);
+    res.status(500).json({
+      error: "تعذر تحليل وتصنيف أصناف الكتالوج عبر Gemini AI: " + (err?.message || "خطأ غير متوقع"),
+    });
   }
 });
 
 // Standard Gemini Generate Endpoint per AI Studio @google/genai guidelines
-app.post("/api/gemini/generate", async (req, res) => {
-  const { prompt, contents, systemInstruction } = req.body;
+app.post("/api/gemini/generate", requireAuth, async (req, res) => {
+  const { prompt, contents, systemInstruction } = req.body || {};
   const userPrompt = prompt || (typeof contents === "string" ? contents : contents?.parts?.[0]?.text) || "مرحباً";
 
   try {
@@ -3762,7 +5514,7 @@ app.post("/api/gemini/generate", async (req, res) => {
 
     const { response, modelUsed } = await robustGenerateContent(
       ai,
-      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
       userPrompt,
       systemInstruction ? { systemInstruction } : {},
       true
@@ -3783,9 +5535,9 @@ app.post("/api/gemini/generate", async (req, res) => {
   }
 });
 
-// Streaming Gemini API Endpoint (Server-Sent Events) with gemini-3.8-flash
-app.post("/api/gemini/stream", async (req, res) => {
-  const { prompt, contents, systemInstruction } = req.body;
+// Streaming Gemini API Endpoint (Server-Sent Events) with gemini-4-hydrogen
+app.post("/api/gemini/stream", requireAuth, async (req, res) => {
+  const { prompt, contents, systemInstruction } = req.body || {};
   const userPrompt = prompt || (typeof contents === "string" ? contents : contents?.parts?.[0]?.text) || "مرحباً";
 
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -3806,7 +5558,7 @@ app.post("/api/gemini/stream", async (req, res) => {
     });
 
     const responseStream = await ai.models.generateContentStream({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: userPrompt,
       config: systemInstruction ? { systemInstruction } : undefined,
     });
@@ -3826,9 +5578,104 @@ app.post("/api/gemini/stream", async (req, res) => {
   }
 });
 
+// --- GOOGLE GENAI MODEL INTERACTIONS API (gemini-4-hydrogen + google_search + thinking_level) ---
+app.post("/api/ai/interaction", requireAuth, async (req, res) => {
+  const {
+    input,
+    prompt,
+    model = "gemini-4-hydrogen",
+    useSearch = true,
+    thinkingLevel = "medium",
+    systemInstruction,
+    previousInteractionId,
+  } = req.body || {};
+
+  const userInput = (input || prompt || "").toString().trim();
+  if (!userInput) {
+    return res.status(400).json({ success: false, error: "نص السؤال (input) مطلوب لبدء التفاعل." });
+  }
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!geminiKey) {
+    return res.status(500).json({
+      success: false,
+      error: "مفتاح GEMINI_API_KEY غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.",
+    });
+  }
+
+  // Normalize legacy model names such as gemini-3.8-flash to active Gemini 4 models
+  const resolvedModel =
+    model === "gemini-3.8-flash" || model === "gemini-flash-latest"
+      ? "gemini-4-hydrogen"
+      : model;
+
+  const allowedThinkingLevels = ["low", "medium", "high", "xhigh"];
+  const normalizedThinking =
+    typeof thinkingLevel === "string" && allowedThinkingLevels.includes(thinkingLevel.toLowerCase())
+      ? thinkingLevel.toLowerCase()
+      : "medium";
+
+  try {
+    const aiClient = new GoogleGenAI({
+      apiKey: geminiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+
+    const interactionParams: any = {
+      model: resolvedModel,
+      input: userInput,
+      generation_config: {
+        thinking_level: normalizedThinking,
+      },
+    };
+
+    if (useSearch) {
+      interactionParams.tools = [{ type: "google_search" }];
+    }
+    if (systemInstruction && typeof systemInstruction === "string" && systemInstruction.trim()) {
+      interactionParams.system_instruction = systemInstruction.trim();
+    }
+    if (previousInteractionId && typeof previousInteractionId === "string" && previousInteractionId.trim()) {
+      interactionParams.previous_interaction_id = previousInteractionId.trim();
+    }
+
+    const interaction = await aiClient.interactions.create(interactionParams);
+
+    let fullOutput = interaction.output_text || "";
+    if (!fullOutput && Array.isArray(interaction.steps)) {
+      for (const step of interaction.steps) {
+        if (step.type === "model_output") {
+          const textContent = step.content?.find((c: any) => c.type === "text") as any;
+          if (textContent?.text) {
+            fullOutput += textContent.text;
+          }
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      interactionId: interaction.id,
+      modelUsed: resolvedModel,
+      output_text: fullOutput,
+      steps: interaction.steps || [],
+    });
+  } catch (err: any) {
+    console.error("Gemini Interaction Error:", err);
+    return res.status(err?.status || 500).json({
+      success: false,
+      error: formatGeminiChatError(err),
+    });
+  }
+});
+
 // --- GOOGLE GENAI INTERACTIONS AGENT API (ANTIGRAVITY & DEEP RESEARCH) ---
-app.post("/api/ai/agent-interaction", async (req, res) => {
-  const { input, prompt, agent = "antigravity-preview-05-2026", background = false } = req.body;
+app.post("/api/ai/agent-interaction", requireAuth, async (req, res) => {
+  const { input, prompt, agent = "antigravity-preview-09-2026", background = false } = req.body || {};
   const userInput = input || prompt;
   if (!userInput || typeof userInput !== "string" || userInput.trim() === "") {
     return res.status(400).json({ error: "نص الإدخال (input/prompt) مطلوب لبدء المحادثة مع الوكيل الذكي" });
@@ -3845,7 +5692,7 @@ app.post("/api/ai/agent-interaction", async (req, res) => {
     });
 
     const interaction = await ai.interactions.create({
-      agent: agent || "antigravity-preview-05-2026",
+      agent: agent || "antigravity-preview-09-2026",
       input: userInput.trim(),
       environment: "remote",
       background: Boolean(background)
@@ -3883,7 +5730,7 @@ app.post("/api/ai/agent-interaction", async (req, res) => {
   }
 });
 
-app.get("/api/ai/agent-interaction/:id", async (req, res) => {
+app.get("/api/ai/agent-interaction/:id", requireAuth, async (req, res) => {
   const { id } = req.params;
   if (!id) {
     return res.status(400).json({ error: "معرف المهمة (interactionId) مطلوب" });
@@ -3934,8 +5781,8 @@ app.get("/api/ai/agent-interaction/:id", async (req, res) => {
 });
 
 // --- GEMINI AI IMAGE GENERATION API ---
-app.post("/api/ai/generate-image", async (req, res) => {
-  const { prompt, aspectRatio = "1:1", imageSize = "1K" } = req.body;
+app.post("/api/ai/generate-image", requireAuth, async (req, res) => {
+  const { prompt, aspectRatio = "1:1", imageSize = "1K" } = req.body || {};
   if (!prompt || typeof prompt !== "string" || prompt.trim() === "") {
     return res.status(400).json({ error: "نص التوجيه (Prompt) مطلوب لتوليد الصورة" });
   }
@@ -4003,8 +5850,8 @@ app.post("/api/ai/generate-image", async (req, res) => {
 });
 
 // --- GEMINI AI IMAGE EDITING API ---
-app.post("/api/ai/edit-image", async (req, res) => {
-  const { prompt, imageBase64, mimeType = "image/png" } = req.body;
+app.post("/api/ai/edit-image", requireAuth, async (req, res) => {
+  const { prompt, imageBase64, mimeType = "image/png" } = req.body || {};
   if (!prompt || !imageBase64) {
     return res.status(400).json({ error: "الصورة والنص التوجيهي مطلوبان لتعديل الصورة" });
   }
@@ -4464,7 +6311,7 @@ app.post(["/gemini-callback", "/api/gemini-callback", "/api/gemini/webhook"], ha
 
 // GET handler to check callback status and instructions
 app.get(["/gemini-callback", "/api/gemini-callback"], (req, res) => {
-  const host = req.get("host") || "ais-pre-oqwx6mdzcwvrhadryzbxjt-13849160368.europe-west1.run.app";
+  const host = req.get("host") || "mandoubak-med-1.vercel.app";
   const protocol = req.protocol === "http" && host.includes("localhost") ? "http" : "https";
   const fullUrl = `${protocol}://${host}/gemini-callback`;
   const secretConfigured = Boolean(
@@ -4485,7 +6332,7 @@ app.get(["/gemini-callback", "/api/gemini-callback"], (req, res) => {
   });
 });
 
-app.get("/api/gemini-callback/events", async (req, res) => {
+app.get("/api/gemini-callback/events", requirePrivileged, async (req, res) => {
   const events = await fetchGeminiWebhooksFromDB();
   res.json({
     success: true,
@@ -4494,13 +6341,13 @@ app.get("/api/gemini-callback/events", async (req, res) => {
   });
 });
 
-app.delete("/api/gemini-callback/events", async (req, res) => {
+app.delete("/api/gemini-callback/events", requirePrivileged, async (req, res) => {
   await clearGeminiWebhooksFromDB();
   res.json({ success: true, message: "تم مسح سجل أحداث الويب هوك" });
 });
 
-app.get("/api/gemini-callback/config", (req, res) => {
-  const host = req.get("host") || "ais-pre-oqwx6mdzcwvrhadryzbxjt-13849160368.europe-west1.run.app";
+app.get("/api/gemini-callback/config", requirePrivileged, (req, res) => {
+  const host = req.get("host") || "mandoubak-med-1.vercel.app";
   const protocol = req.protocol === "http" && host.includes("localhost") ? "http" : "https";
   const fullUrl = `${protocol}://${host}/gemini-callback`;
   const secretConfigured = Boolean(
@@ -4531,8 +6378,8 @@ print(f"Created webhook: {webhook.name}, {webhook.id}")`
   });
 });
 
-app.post("/api/gemini-callback/config", async (req, res) => {
-  const { secret } = req.body;
+app.post("/api/gemini-callback/config", requirePrivileged, async (req, res) => {
+  const { secret } = req.body || {};
   const db = getDB();
   if (!db.settings) db.settings = { ...DEFAULT_SETTINGS };
   db.settings.geminiWebhookSecret = (secret || "").trim();
@@ -4544,8 +6391,8 @@ app.post("/api/gemini-callback/config", async (req, res) => {
   });
 });
 
-app.post("/api/gemini-callback/test", async (req, res) => {
-  const { eventType = "batch.succeeded", batchId, model = "gemini-3.8-flash", shouldSimulateSignature = true } = req.body;
+app.post("/api/gemini-callback/test", requirePrivileged, async (req, res) => {
+  const { eventType = "batch.succeeded", batchId, model = "gemini-3.8-flash", shouldSimulateSignature = true } = req.body || {};
 
   const actualBatchId = batchId || `batches/batch_${Date.now().toString(36)}`;
   const testPayload = {
@@ -4588,7 +6435,7 @@ app.post("/api/gemini-callback/test", async (req, res) => {
     batchId: actualBatchId,
     model,
     status: eventType === "batch.succeeded" ? "succeeded" : "failed",
-    outputUri: testPayload.data.output_uri,
+    outputUri: testPayload.data.output_uri || undefined,
     totalCount: testPayload.data.total_count,
     completedCount: testPayload.data.completed_count,
     failedCount: testPayload.data.failed_count,
@@ -4614,23 +6461,147 @@ app.post("/api/gemini-callback/test", async (req, res) => {
 });
 
 
-app.post("/api/system/reset", async (req, res) => {
+app.post("/api/system/reset", requirePrivileged, async (req, res) => {
   await resetSystemInDB();
   res.json({ success: true, message: "تم إعادة ضبط النظام بنجاح" });
 });
 
 
+app.post("/api/google-chat/events", (req, res) => {
+  const body = req.body || {};
+  const isWorkspaceAddon = Boolean(body.chat || body.commonEventObject);
+
+  if (isWorkspaceAddon) {
+    const chatEvent = body.chat || {};
+    if (chatEvent.appHomePayload) {
+      return res.json({
+        action: {
+          navigations: [
+            {
+              pushCard: {
+                header: {
+                  title: "مندوبك الطبي - Mandoubak Med",
+                  subtitle: "د. بلال القيسي | نظام المبيعات والطلبيات الدوائية",
+                },
+                sections: [
+                  {
+                    widgets: [
+                      {
+                        textParagraph: {
+                          text: "مرحباً بك في تطبيق مندوبك الطبي عبر Google Chat. يمكنك متابعة الطلبيات والزيارات من المنصة الرئيسية.",
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    if (chatEvent.removedFromSpacePayload) {
+      return res.status(200).json({});
+    }
+
+    const incomingText = String(chatEvent.messagePayload?.message?.text || "").trim();
+    const replyText = incomingText
+      ? `تم استلام رسالتك في مندوبك الطبي: "${incomingText}". للمتابعة التفصيلية افتح لوحة التطبيق الرسمية.`
+      : "أهلاً بك في تطبيق مندوبك الطبي (د/ بلال القيسي) على Google Chat!";
+
+    return res.json({
+      hostAppDataAction: {
+        chatDataAction: {
+          createMessageAction: {
+            message: {
+              text: replyText,
+            },
+          },
+        },
+      },
+    });
+  }
+
+  const eventType = String(body.type || "").toUpperCase();
+  if (eventType === "REMOVED_FROM_SPACE") {
+    return res.status(200).json({});
+  }
+  if (eventType === "ADDED_TO_SPACE") {
+    return res.json({
+      text: "أهلاً بكم! تم تفعيل بوت مندوبك الطبي (د/ بلال القيسي) في هذه المساحة بنجاح.",
+    });
+  }
+
+  const userText = String(body.message?.text || "").trim();
+  return res.json({
+    text: userText
+      ? `تم استلام استفسارك: "${userText}" — يمكنك إدارته مباشرة من لوحة مندوبك الطبي.`
+      : "مرحباً بك في تطبيق مندوبك الطبي - Mandoubak Med.",
+  });
+});
+
+app.get("/api/telegram/status", requirePrivileged, (_req, res) => {
+  res.json({
+    configured: isTelegramConfigured(),
+    hasBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+    hasChatId: Boolean(process.env.TELEGRAM_CHAT_ID?.trim()),
+  });
+});
+
+app.post("/api/telegram/test", requirePrivileged, async (req, res) => {
+  if (!isTelegramConfigured()) {
+    return res.status(400).json({
+      error: "متغيرات TELEGRAM_BOT_TOKEN أو TELEGRAM_CHAT_ID غير مضبوطة على الخادم.",
+    });
+  }
+  try {
+    const customMsg = typeof req.body?.message === "string" && req.body.message.trim()
+      ? req.body.message.trim()
+      : "✅ اختبار تنبيهات تيليجرام من خادم مندوبك الطبي بنجاح!";
+    const result = await sendTelegramAlert(customMsg);
+    return res.json({ success: true, result });
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || "تعذر إرسال رسالة الاختبار إلى تيليجرام.",
+    });
+  }
+});
+
+app.get("/terms", (_req, res) => {
+  res.sendFile(path.join(process.cwd(), "public", "terms.html"));
+});
+
+app.get("/privacy", (_req, res) => {
+  res.sendFile(path.join(process.cwd(), "public", "privacy.html"));
+});
+
 // ---------------- VITE MIDDLEWARE / STATIC SERVING ----------------
 
 async function startServer() {
   const distPath = path.join(process.cwd(), "dist");
-  if (process.env.NODE_ENV === "production" && fs.existsSync(distPath)) {
-    app.use(express.static(distPath));
+  const isCompiledServer = typeof process.argv[1] === "string" && process.argv[1].endsWith("server.cjs");
+  if ((process.env.NODE_ENV === "production" || isCompiledServer) && fs.existsSync(path.join(distPath, "index.html"))) {
+    app.use(express.static(distPath, {
+      setHeaders: (res, filePath) => {
+        if (
+          filePath.endsWith("index.html") ||
+          filePath.endsWith("firebase-messaging-sw.js") ||
+          filePath.endsWith("sw.js")
+        ) {
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        } else if (filePath.endsWith("manifest.webmanifest")) {
+          res.setHeader("Cache-Control", "no-cache");
+        }
+      },
+    }));
     app.get("*", (req, res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   } else {
     try {
+      const { createServer: createViteServer } = await import("vite");
       const vite = await createViteServer({
         server: { middlewareMode: true, hmr: false },
         appType: "spa",
@@ -4647,11 +6618,15 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Mandoubak Med Server running on http://localhost:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
 }
 
 if (!process.env.VERCEL) {
   startServer();
 }
+
+export default app;
