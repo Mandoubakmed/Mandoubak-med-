@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import { DeviceInfo } from "../types";
 import {
   Smartphone,
@@ -29,7 +29,7 @@ export const DeviceInfoModal: React.FC<DeviceInfoModalProps> = ({
   deviceInfo,
   onRefresh,
 }) => {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = React.useState(false);
 
   if (!isOpen) return null;
 

@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { authenticatedFetch as fetch } from "../utils/authenticatedFetch";
 import { User, Notification, Visit, Order, StockReport, AppSettings } from "../types";
 import { collection, getDocs, doc, setDoc } from "firebase/firestore";
 import { db, isFirebaseConfigured, getDocsWithTimeout } from "../firebase";
@@ -41,9 +40,6 @@ import {
   Bot
 } from "lucide-react";
 import { PharmacyOrdersChart } from "./PharmacyOrdersChart";
-import { DailyOrderVolumeChart } from "./DailyOrderVolumeChart";
-import { OrderResponseSpeedChart } from "./OrderResponseSpeedChart";
-import { MonthlyVisitsChart } from "./MonthlyVisitsChart";
 import { GeminiChatModal } from "./GeminiChatModal";
 
 
@@ -751,7 +747,24 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
                       <span className="text-3xs text-slate-400 font-mono">{userMetrics.total} مستخدم</span>
                     </h4>
 
-                    {/* Progress multi-bar removed as requested */}
+                    {/* Progress multi-bar */}
+                    <div className="h-3 w-full bg-slate-200 rounded-full overflow-hidden flex">
+                      <div 
+                        style={{ width: `${userMetrics.total > 0 ? (userMetrics.pharmaciesCount / userMetrics.total) * 100 : 50}%` }} 
+                        className="bg-teal-600 h-full transition-all"
+                        title={`صيدليات: ${userMetrics.pharmaciesCount}`}
+                      />
+                      <div 
+                        style={{ width: `${userMetrics.total > 0 ? (userMetrics.doctorsCount / userMetrics.total) * 100 : 30}%` }} 
+                        className="bg-blue-600 h-full transition-all"
+                        title={`أطباء: ${userMetrics.doctorsCount}`}
+                      />
+                      <div 
+                        style={{ width: `${userMetrics.total > 0 ? (userMetrics.repsCount / userMetrics.total) * 100 : 20}%` }} 
+                        className="bg-emerald-500 h-full transition-all"
+                        title={`مندوبين: ${userMetrics.repsCount}`}
+                      />
+                    </div>
 
                     <div className="flex items-center justify-between text-3xs font-bold text-slate-600 pt-1">
                       <span className="flex items-center gap-1">
@@ -806,14 +819,9 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="mt-4">
                   <PharmacyOrdersChart orders={orders} />
-                  <DailyOrderVolumeChart orders={orders} />
                 </div>
-
-                <OrderResponseSpeedChart orders={orders} />
-
-                <MonthlyVisitsChart visits={visits} />
 
                 {/* Visit Tracking Highlights Summary */}
                 {isVisitTrackingEnabled && (
@@ -1031,8 +1039,6 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
 
                 {isVisitTrackingEnabled ? (
                   <div className="space-y-4">
-                    <MonthlyVisitsChart visits={visits} />
-
                     {/* Rep Leaderboard Grid */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {visitMetrics.repVisitsList.map((rep, idx) => (
@@ -1096,13 +1102,6 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
           </AnimatePresence>
         </div>
       </div>
-
-      <GeminiChatModal
-        isOpen={isChatOpen}
-        onClose={() => setIsChatOpen(false)}
-        userRole="rep"
-        userName="د/ بلال القيسي"
-      />
     </div>
   );
 };
