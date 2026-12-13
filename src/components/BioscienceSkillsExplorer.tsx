@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from "react";
-import { authenticatedFetch as fetch } from "../utils/authenticatedFetch";
 import {
   FlaskConical,
   Dna,

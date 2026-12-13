@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useRef } from "react";
-import { authenticatedFetch as fetch } from "../utils/authenticatedFetch";
 import {
   GraduationCap,
   Award,
@@ -1929,7 +1928,7 @@ export const MedicalExamHub: React.FC<MedicalExamHubProps> = ({ onClose, userRol
                           outerRadius={80}
                           paddingAngle={5}
                           dataKey="value"
-                          label={({ name, percent }) => `${name} (${((percent || 0) * 100).toFixed(0)}%)`}
+                          label={({ name, percent }) => `${name} (${(percent * 100).toFixed(0)}%)`}
                         >
                           <Cell fill="#10b981" />
                           <Cell fill="#f43f5e" />

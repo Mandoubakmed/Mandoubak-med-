@@ -24,17 +24,6 @@ export interface OfflineSyncStats {
   isOnline: boolean;
 }
 
-export interface SyncLogEntry {
-  id: string;
-  timestamp: string;
-  status: "success" | "failed";
-  message: string;
-  details?: string;
-  syncedCount?: number;
-  failedCount?: number;
-  type?: "manual" | "auto" | "check";
-}
-
 export interface KeepNote {
   id: string;
   title: string;
@@ -51,21 +40,13 @@ export interface KeepNote {
   createdAt?: string;
 }
 
-export interface UserPermissions {
-  canAccessStockReports: boolean;
-  canReceiveTargetedNotifications: boolean;
-  canExportReports: boolean;
-  canViewVisits: boolean;
-  canViewAgreements: boolean;
-}
-
 export interface User {
   id: string;
-  phone?: string;
+  phone: string;
   name: string;
   role: UserRole;
   email?: string;
-  entityName?: string;
+  entityName?: string; // Pharmacy or clinic name
   location?: string;
   notes?: string;
   avatar?: string;
@@ -74,14 +55,7 @@ export interface User {
   confirmationCode?: string;
   password?: string;
   deviceRegistered?: boolean;
-  fcmToken?: string;
-  fcmTokens?: string[];
-  fcmUpdatedAt?: string;
-  createdAt?: string;
-  permissions?: UserPermissions;
-  // Added optional fields often used in partial objects
-  userId?: string; 
-  orcidId?: string;
+  createdAt: string;
 }
 
 export interface AppSettings {
@@ -109,8 +83,6 @@ export interface Product {
   barcode?: string;
   activeIngredient?: string;
   dosageForm?: string;
-  stock?: number;
-  lowStockThreshold?: number;
   createdAt?: string;
 }
 
@@ -164,10 +136,7 @@ export interface Order {
   syncError?: string;
   isArchived?: boolean;
   archivedAt?: string;
-  respondedAt?: string;
-  approvedAt?: string;
   completedAt?: string;
-  updatedAt?: string;
 }
 
 export interface VisitTask {
@@ -201,8 +170,6 @@ export interface Notification {
   sentVia?: "cloud_function" | "system" | "manual";
   deliveryStatus?: "sent" | "delivered" | "queued";
   createdAt: string;
-  isArchived?: boolean;
-  archivedAt?: string;
 }
 
 export type AgreementType = "bonus" | "samples" | "gift_support" | "discount_terms" | "other";
